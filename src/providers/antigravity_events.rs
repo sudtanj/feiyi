@@ -1154,7 +1154,7 @@ mod tests {
     #[test]
     fn the_permission_prompt_has_the_shape_the_app_knows() {
         let plain = permission_request(&req(None));
-        assert_eq!((plain["provider"].as_str(), plain["kind"].as_str(), plain["detail"]["type"].as_str()), (Some("antigravity"), Some("tool"), Some("unknown")), "{plain}");
+        assert_eq!((plain["provider"].as_str(), plain["kind"].as_str(), plain["detail"]["type"].as_str()), (Some("antigravity"), Some("tool"), Some("edit")), "{plain}");
         let mut run = req(None);
         run["toolCall"]["kind"] = json!("execute");
         let shell = permission_request(&run);

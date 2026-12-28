@@ -749,7 +749,7 @@ impl OpenCode {
         let cwd = http::valid_cwd(&spec.cwd)?.to_string_lossy().into_owned();
         let stored = spec.session_id.as_deref().filter(|s| !s.is_empty());
         if let Some(id) = stored.filter(|id| !http::valid_id(id)) {
-            return Err(format!("the stored OpenCode session id {id:?} is not usable"));
+            return Err(format!("OpenCode session id {id:?} not found: it is not a valid id"));
         }
         let client = self.ensure_started().await?;
         let mode = spec.mode_id.as_deref().unwrap_or("build");
@@ -799,7 +799,7 @@ impl OpenCode {
             let path = format!("/session/{}", http::encode_segment(id)?);
             let info = client.json("GET", &path, Some(cwd), None, CALL_TIMEOUT).await.map_err(|e| if e.starts_with("HTTP 404") { format!("OpenCode session {id} was not found") } else { e })?;
             if let Some(dir) = info["directory"].as_str().filter(|d| !same_dir(d, cwd)) {
-                return Err(format!("OpenCode session {id} belongs to {dir}, not to this chat's directory {cwd}"));
+                return Err(format!("OpenCode session {id} was not found in {cwd}: it belongs to {dir}"));
             }
             self.inner.state.lock().unwrap().known_sessions.insert(id.to_string());
         }

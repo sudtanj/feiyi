@@ -72,12 +72,28 @@ pub fn codex_modes() -> Value {
     ])
 }
 
+pub fn opencode_modes() -> Value {
+    serde_json::json!([
+        { "id": "build", "label": "Build", "description": "Ask before running commands, editing files or fetching pages" },
+        { "id": "plan", "label": "Plan", "description": "Read-only planning" },
+        { "id": "bypassPermissions", "label": "Bypass", "description": "Never ask (dangerous)" }
+    ])
+}
+
 pub fn default_mode(provider: &str) -> &'static str {
-    if provider == "codex" { "auto" } else { "default" }
+    match provider {
+        "codex" => "auto",
+        "opencode" => "build",
+        _ => "default",
+    }
 }
 
 pub fn modes_for(provider: &str) -> Value {
-    if provider == "codex" { codex_modes() } else { claude_modes() }
+    match provider {
+        "codex" => codex_modes(),
+        "opencode" => opencode_modes(),
+        _ => claude_modes(),
+    }
 }
 
 /// Reasoning-effort levels passed to `claude --effort`.
@@ -142,7 +158,7 @@ pub fn claude_context_window(model: &str) -> Option<u64> {
 }
 
 pub fn is_supported(provider: &str) -> bool {
-    provider == "claude" || provider == "codex"
+    matches!(provider, "claude" | "codex" | "opencode")
 }
 
 /// Largest file an agent or its tool commands may write.
@@ -257,8 +273,37 @@ mod tests {
 
     #[test]
     fn only_known_providers_are_supported() {
-        assert!(is_supported("claude") && is_supported("codex"));
-        assert!(!is_supported("gemini"));
+        assert!(is_supported("claude") && is_supported("codex") && is_supported("opencode"));
+        for no in ["gemini", "", "OpenCode", "opencode ", "claude-code"] {
+            assert!(!is_supported(no), "{no:?}");
+        }
+    }
+
+    #[test]
+    fn opencode_modes_and_default() {
+        let modes = modes_for("opencode");
+        assert_eq!(modes, opencode_modes());
+        let ids: Vec<&str> = modes.as_array().unwrap().iter().map(|m| m["id"].as_str().unwrap()).collect();
+        assert_eq!(ids, ["build", "plan", "bypassPermissions"]);
+        assert_eq!(default_mode("opencode"), "build");
+        let bypass = modes.as_array().unwrap().iter().find(|m| m["id"] == "bypassPermissions").unwrap();
+        assert!(bypass["description"].as_str().unwrap().contains("Never ask (dangerous)"), "{bypass}");
+        for m in modes.as_array().unwrap() {
+            assert!(m["label"].as_str().is_some_and(|l| !l.is_empty()) && m["description"].as_str().is_some_and(|d| !d.is_empty()), "{m}");
+        }
+    }
+
+    #[test]
+    fn the_other_providers_keep_their_modes() {
+        assert_eq!(modes_for("claude"), claude_modes());
+        assert_eq!(modes_for("codex"), codex_modes());
+        assert_eq!((default_mode("claude"), default_mode("codex")), ("default", "auto"));
+    }
+
+    #[test]
+    fn cli_stopped_carries_its_cli() {
+        let event = ProviderEvent::CliStopped { cli: "opencode" };
+        assert!(matches!(event, ProviderEvent::CliStopped { cli: "opencode" }));
     }
 
     #[test]

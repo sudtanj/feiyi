@@ -3458,6 +3458,7 @@ mod opencode_e2e {
             ("GET", ["global", "event"]) if scenario == "fallback" => respond(&mut sock, 404, &json!({ "error": "not found" })).await,
             ("GET", ["global", "event"]) => sse(sh, sock, true).await,
             ("GET", ["event"]) if scenario == "fallback" => sse(sh, sock, false).await,
+            ("GET", ["provider"]) if scenario == "provider_error" => respond(&mut sock, 500, &json!({ "error": "provider-list-exploded" })).await,
             ("GET", ["provider"]) => respond(&mut sock, 200, &provider_json(&scenario)).await,
             ("GET", ["config"]) => respond(&mut sock, 200, &json!({ "model": MODEL })).await,
             ("POST", ["session"]) => {
@@ -3510,6 +3511,7 @@ mod opencode_e2e {
                 emit(&sh, id, idle_event(id));
                 respond(&mut sock, 200, &json!(true)).await
             }
+            ("POST", ["permission", _, "reply"]) if scenario == "legacy_reply" => respond(&mut sock, 404, &json!({ "error": "no such route" })).await,
             ("POST", ["permission", pid, "reply"]) => {
                 let answer = serde_json::from_slice::<Value>(&req.body).ok().and_then(|b| b["reply"].as_str().map(String::from)).unwrap_or_default();
                 permission_reply(&sh, &mut sock, pid, answer).await
@@ -3669,7 +3671,7 @@ mod opencode_e2e {
                 pause(300).await;
                 emit(&sh, &sid, asked(&sid, &format!("per_late_{sid}"), "bash", &["echo late"], Some("echo late")));
             }
-            ("permission", _) => {
+            ("permission" | "legacy_reply", _) => {
                 emit(&sh, &sid, assistant);
                 let tool_id = part_id("c");
                 emit(&sh, &sid, upd(toolpart(&sid, &mid, &tool_id, "call_p", "running", None, None)));
@@ -4505,6 +4507,30 @@ FAKE_OPENCODE_ARGS="$*" FAKE_OPENCODE_SCENARIO='@SCENARIO@' FAKE_OPENCODE_LOG="$
     }
 
     #[tokio::test]
+    /// Failure-mode table: the provider call fails. The turn fails with the server's text and the disk cache is kept.
+    #[tokio::test]
+    async fn opencode_provider_list_error_fails_the_turn_and_keeps_the_cache() {
+        let d = start_opencode(unique_dir("ocprovfail"), "text", false, &[]);
+        let mut ws = connect(d.port).await;
+        hello(&mut ws, None).await;
+        chat(&mut ws, &d.dir.join("work"), "build", "hi").await;
+        let cache = d.dir.join("home").join("opencode-models.json");
+        wait_until("cache written", || cache.exists()).await;
+        let before = std::fs::read_to_string(&cache).unwrap();
+        let dir = stop_keep(d);
+
+        let d = start_opencode(dir, "provider_error", false, &[]);
+        let mut ws = connect(d.port).await;
+        hello(&mut ws, None).await;
+        let listed = rpc(&mut ws, json!({ "type": "list_provider_models_request", "requestId": "lm", "provider": "opencode" }), "list_provider_models_response").await;
+        assert!(listed["error"].is_string(), "the app sees an error, not a silent empty list: {listed}");
+        let agent = new_agent(&mut ws, &d.dir.join("work2"), "build", "hi").await;
+        let end = end_of_turn(&mut ws, &agent).await;
+        assert_eq!(end["type"], "turn_failed", "{end}");
+        assert!(prompt_bodies(&d.dir).is_empty(), "no prompt without a resolved model");
+        assert_eq!(std::fs::read_to_string(&cache).unwrap(), before, "a failed fetch does not touch the cache");
+    }
+
     async fn opencode_no_provider_connected_fails_with_auth_login_text() {
         let d = start_opencode(unique_dir("ocnoprov"), "no_provider", false, &[("PASEO_RETRY_MAX", "2"), ("PASEO_RETRY_BASE_SECS", "1")]);
         let mut ws = connect(d.port).await;
@@ -4955,6 +4981,24 @@ FAKE_OPENCODE_ARGS="$*" FAKE_OPENCODE_SCENARIO='@SCENARIO@' FAKE_OPENCODE_LOG="$
     }
 
     #[tokio::test]
+    /// Failure-mode table: a server without the current reply route gets the legacy route, once.
+    #[tokio::test]
+    async fn opencode_reply_falls_back_to_the_legacy_route_on_404() {
+        let d = start_opencode(unique_dir("oclegacy"), "legacy_reply", false, &[]);
+        let mut ws = connect(d.port).await;
+        hello(&mut ws, None).await;
+        let agent = new_agent(&mut ws, &d.dir.join("work"), "build", "plain").await;
+        let request = wait_for_permission(&mut ws, &agent).await;
+        answer_permission(&mut ws, &agent, request["id"].as_str().unwrap(), "allow").await;
+        assert_eq!(end_of_turn(&mut ws, &agent).await["type"], "turn_completed");
+        assert_eq!(hits(&d.dir, "POST", "/permission/per_ses_1_1/reply").len(), 1, "the current route is tried first, once");
+        let legacy = hits(&d.dir, "POST", "/session/ses_1/permissions/per_ses_1_1");
+        assert_eq!(legacy.len(), 1, "then the legacy route, once");
+        assert_eq!(legacy[0]["body"]["response"], "once", "never `always`");
+        let items = timeline(&mut ws, &agent).await;
+        assert!(items.iter().any(|i| i["type"] == "tool_call" && i["callId"] == "call_p" && i["status"] == "completed"), "{items:?}");
+    }
+
     async fn opencode_permission_deny_continues_and_tool_fails() {
         let d = start_opencode(unique_dir("ocdeny"), "permission", false, &[]);
         let mut ws = connect(d.port).await;

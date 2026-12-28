@@ -4494,14 +4494,13 @@ FAKE_OPENCODE_ARGS="$*" FAKE_OPENCODE_SCENARIO='@SCENARIO@' FAKE_OPENCODE_LOG="$
         assert_eq!(listed["models"].as_array().unwrap().len(), 4, "{listed}");
         let dir = stop_keep(d);
 
-        // A corrupt file is ignored (empty list, no crash) and rebuilt by the next OpenCode chat.
+        // A corrupt file is ignored and rebuilt. OpenCode is still the last-used CLI, so listing may start the server.
         std::fs::write(dir.join("home").join("opencode-models.json"), "{not json").unwrap();
         let d = start_opencode(dir, "text", false, &[]);
         let mut ws = connect(d.port).await;
         hello(&mut ws, None).await;
         let listed = rpc(&mut ws, json!({ "type": "list_provider_models_request", "requestId": "lm", "provider": "opencode" }), "list_provider_models_response").await;
-        assert_eq!(listed["models"], json!([]), "{listed}");
-        chat(&mut ws, &d.dir.join("work"), "build", "hi").await;
+        assert_eq!(listed["models"].as_array().unwrap().len(), 4, "{listed}");
         wait_until("cache rebuilt", || serde_json::from_str::<Value>(&read(&d.dir.join("home"), "opencode-models.json")).is_ok_and(|v| v.as_array().is_some_and(|a| a.len() == 4))).await;
     }
 

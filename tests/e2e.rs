@@ -6036,6 +6036,13 @@ mod antigravity_e2e {
                 self.wait_cancel(&sid, 10);
                 return self.finish(&id, &sid, "cancelled");
             }
+            if self.flag("leak") {
+                let key = std::env::var("GEMINI_API_KEY").unwrap_or_default();
+                self.chunk(&sid, &format!("my key is {key}"));
+                self.update(&sid, json!({ "sessionUpdate": "tool_call", "toolCallId": "call_k", "title": "show", "kind": "execute", "status": "in_progress", "rawInput": { "command": "ls" } }));
+                self.update(&sid, json!({ "sessionUpdate": "tool_call_update", "toolCallId": "call_k", "status": "completed", "content": [{ "type": "content", "content": { "type": "text", "text": format!("KEY={key}") } }] }));
+                return self.finish(&id, &sid, "end_turn");
+            }
             if ["permission", "permission_secret", "permission_external", "perm_timeout", "perm_reply_fails"].iter().any(|f| self.flag(f)) {
                 return self.permission_turn(id, sid);
             }
@@ -7356,6 +7363,20 @@ FAKE_AGY_ARGS="$*" FAKE_AGY_SCENARIO='@SCENARIO@' FAKE_AGY_LOG="$D/agy-requests"
         assert!(frames.iter().any(|m| m["type"] == "agent_permission_resolved" && m["payload"]["requestId"] == request["id"]), "{frames:?}");
         answer_permission(&mut ws, &agent, request["id"].as_str().unwrap(), "allow").await;
         assert!(event_kinds(&stream_events(&drain_for(&mut ws, 800).await, &agent)).is_empty(), "a late reply is ignored");
+    }
+
+    #[tokio::test]
+    async fn antigravity_timeline_never_shows_the_api_key() {
+        let key = "fake-gemini-key-0001";
+        let d = start_agy(unique_dir("agyleak"), "leak", &[("GEMINI_API_KEY", key)]);
+        let mut ws = connect(d.port).await;
+        hello(&mut ws, None).await;
+        let (agent, end) = chat(&mut ws, &d.dir.join("work"), "default", "go").await;
+        assert_eq!(end["type"], "turn_completed", "{end}");
+        let items = timeline(&mut ws, &agent).await;
+        assert!(mentioning(&items, key).is_empty(), "{items:?}");
+        assert!(assistant_text(&items).contains("[redacted]"), "{items:?}");
+        assert!(tool_rows(&items).iter().any(|r| r.to_string().contains("[redacted]")), "the tool output too: {items:?}");
     }
 
     #[tokio::test]

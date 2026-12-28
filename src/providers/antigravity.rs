@@ -394,6 +394,20 @@ impl Antigravity {
         events::redact(text, &[gemini.as_str(), zilong])
     }
 
+    /// `item` with `redacted` applied to every string in it: message text, tool output and detail.
+    fn redacted_item(&self, mut item: Value) -> Value {
+        fn walk(this: &Antigravity, value: &mut Value) {
+            match value {
+                Value::String(text) => *text = this.redacted(text),
+                Value::Array(list) => list.iter_mut().for_each(|v| walk(this, v)),
+                Value::Object(map) => map.values_mut().for_each(|v| walk(this, v)),
+                _ => {}
+            }
+        }
+        walk(self, &mut item);
+        item
+    }
+
     /// An error for the user: a JSON-RPC error object through `acp_error`, any other text as it is.
     fn error_text(&self, error: &str) -> String {
         let text = match serde_json::from_str::<Value>(error) {
@@ -771,27 +785,26 @@ impl Antigravity {
                         None => {}
                     }
                 }
-                self.emit(ProviderEvent::Timeline { agent_id: agent.clone(), item });
+                self.emit(ProviderEvent::Timeline { agent_id: agent.clone(), item: self.redacted_item(item) });
                 None
             }
             Update::ToolCall { item, paths } => {
                 if let (Some(id), true) = (item["callId"].as_str(), turn.tools.len() < MAX_TOOLS) {
                     turn.tools.insert(id.to_string(), (item["name"].as_str().unwrap_or("tool").to_string(), item["detail"].clone()));
                 }
-                let command = item["detail"]["command"].as_str().map(str::to_string);
-                self.emit(ProviderEvent::Timeline { agent_id: agent.clone(), item });
-                Some((paths, command))
+                self.emit(ProviderEvent::Timeline { agent_id: agent.clone(), item: self.redacted_item(item) });
+                Some(paths)
             }
             Update::Mode(_) | Update::Ignored => None,
         };
         touch(st);
         drop(guard);
         // Tools `agy` runs without asking: the guard sees them only here, after the fact (best effort).
-        if let Some((paths, command)) = guarded {
-            if let Some(hit) = events::secret_in(&paths, command.as_deref(), &cwd, &home_dir(), &self.state_dir()) {
+        if let Some(paths) = guarded {
+            if let Some(hit) = events::secret_in(paths.as_deref(), &cwd, &home_dir(), &self.state_dir()) {
                 crate::warn!("antigravity: stopped a tool call that names a protected path");
                 self.cancel_session(&session);
-                let hit: String = hit.chars().take(200).collect();
+                let hit = self.redacted(&hit.chars().take(200).collect::<String>());
                 self.end_turn(&agent, serial, End::Failed(format!("feiyi guard: Antigravity used {hit}, which holds secrets, so the turn was stopped.")));
             }
         }

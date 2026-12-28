@@ -7,7 +7,6 @@ use super::tools::{self, s};
 use crate::usage::Counters;
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 pub const SIGN_IN: &str = "Antigravity is not signed in. Run `agy login --no-browser` as the user that runs feiyi, or set GEMINI_API_KEY and modelProvider: gemini in ~/.gemini/antigravity-cli/settings.json. On a host with no keyring set AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 in feiyi's environment.";
@@ -17,10 +16,9 @@ const MAX_ERROR: usize = 500;
 const MAX_MODELS: usize = 500;
 const MAX_BOOKED: usize = 256;
 const MAX_FORM_TEXT: usize = 4096;
+const MAX_WALK_DEPTH: usize = 32;
+const MAX_WALK_STRINGS: usize = 4096;
 const MAX_TIMEOUT_SECS: u64 = 86_400;
-const TOKEN_DIR: &str = "/.gemini/antigravity-cli";
-/// Tool input fields that hold a path, pattern or command (the guard's list plus the ACP spellings).
-const PATH_KEYS: &[&str] = &["file_path", "filePath", "path", "notebook_path", "pattern", "command", "paths"];
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Verdict {
@@ -33,8 +31,8 @@ pub enum Verdict {
 pub enum Update {
     /// A timeline item to emit as is.
     Item(Value),
-    /// A tool row to emit, plus the paths and commands it names for the secret guard.
-    ToolCall { item: Value, paths: Vec<String> },
+    /// A tool row to emit, plus the strings it holds for the secret guard (`None`: too big to read).
+    ToolCall { item: Value, paths: Option<Vec<String>> },
     /// `current_mode_update`: the mode `agy` now reports.
     Mode(String),
     Ignored,
@@ -162,7 +160,7 @@ pub fn acp_error(e: &Value) -> String {
 }
 
 /// `text` with every occurrence of each non-empty secret (overlapping ones too) and every
-/// `Bearer <token>` value replaced by a marker.
+/// `Bearer <token>`, Google token and `refresh_token` value replaced by a marker.
 pub fn redact(text: &str, secrets: &[&str]) -> String {
     let mut spans: Vec<(usize, usize)> = Vec::new();
     for &secret in secrets.iter().filter(|s| !s.is_empty()) {
@@ -185,7 +183,40 @@ pub fn redact(text: &str, secrets: &[&str]) -> String {
         done = end;
     }
     out.push_str(&text[done..]);
-    redact_bearer(&out)
+    redact_tokens(&redact_bearer(&out))
+}
+
+/// Google access tokens (`ya29.`), API keys (`AIza`) and the value after `refresh_token` (as JSON,
+/// a form field or `key=value`), each replaced by a marker.
+fn redact_tokens(text: &str) -> String {
+    const MIN_TOKEN: usize = 10;
+    let lower = text.to_ascii_lowercase();
+    let end_of = |from: usize| text[from..].find(|c: char| c.is_whitespace() || "\"'\\,&};<>".contains(c)).map_or(text.len(), |n| from + n);
+    let mut out = String::with_capacity(text.len());
+    let (mut done, mut at) = (0, 0);
+    while at < text.len() {
+        let rest = &lower[at..];
+        let start = if text[at..].starts_with("ya29.") || text[at..].starts_with("AIza") {
+            Some(at)
+        } else if rest.starts_with("refresh_token") {
+            let from = at + "refresh_token".len();
+            let gap = text[from..].find(|c: char| !(c.is_whitespace() || matches!(c, '"' | '\'' | '\\' | ':' | '='))).map_or(text.len() - from, |n| n);
+            text[from..from + gap].contains([':', '=']).then_some(from + gap)
+        } else {
+            None
+        };
+        match start.map(|s| (s, end_of(s))).filter(|(s, e)| e - s >= MIN_TOKEN) {
+            Some((s, e)) => {
+                out.push_str(&text[done..s]);
+                out.push_str(MARK);
+                done = e;
+                at = e;
+            }
+            None => at += text[at..].chars().next().map_or(1, char::len_utf8),
+        }
+    }
+    out.push_str(&text[done..]);
+    out
 }
 
 fn redact_bearer(text: &str) -> String {
@@ -215,11 +246,10 @@ pub fn pick_option(options: &Value, allow: bool) -> Option<String> {
 
 /// What to do with `session/request_permission` params. A path or command the secret guard names
 /// is rejected in every mode, also when it reaches the secret through `..`, `~`, `$HOME` or a
-/// symlink. Otherwise bypass allows and every other mode asks. A path outside the project
-/// (`is_external_path`) is therefore never allowed outside bypass.
+/// symlink, and when the input is too large to check. Otherwise bypass allows and every other
+/// mode asks, so a path outside the project is never allowed outside bypass.
 pub fn permission_verdict(req: &Value, bypass: bool, cwd: &str, home: &str, state_dir: &str) -> Verdict {
-    let call = &req["toolCall"];
-    if secret_in(&guarded_texts(&call["rawInput"], &call["locations"]), call["rawInput"]["command"].as_str(), cwd, home, state_dir).is_some() {
+    if secret_in(guarded_texts(&req["toolCall"]).as_deref(), cwd, home, state_dir).is_some() {
         return Verdict::Reject;
     }
     if bypass {
@@ -229,12 +259,20 @@ pub fn permission_verdict(req: &Value, bypass: bool, cwd: &str, home: &str, stat
     }
 }
 
-/// The first of `texts` that names a secret path in any spelling, else `command` when it reads a
-/// secret variable. Shared by the permission verdict and the check of tool calls `agy` runs unasked.
-pub fn secret_in(texts: &[String], command: Option<&str>, cwd: &str, home: &str, state_dir: &str) -> Option<String> {
+/// The first of `texts` that names a secret path in any spelling or reads a secret variable, a
+/// text over `MAX_FORM_TEXT` counting as a hit; `None` texts (`guarded_texts` gave up) hit too.
+/// Shared by the permission verdict and the check of tool calls `agy` runs unasked.
+pub fn secret_in(texts: Option<&[String]>, cwd: &str, home: &str, state_dir: &str) -> Option<String> {
+    let Some(texts) = texts else { return Some("an input too large to check".to_string()) };
     let real_state = std::fs::canonicalize(state_dir).map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|_| state_dir.to_string());
-    let path_hit = texts.iter().find(|text| forms(text, cwd, home).iter().any(|f| names_token_dir(f) || crate::guard::names_secret_path(f, state_dir) || crate::guard::names_secret_path(f, &real_state)));
-    path_hit.cloned().or_else(|| command.filter(|c| crate::guard::reads_secret_env(&expand_home(c, home))).map(str::to_string))
+    texts
+        .iter()
+        .find(|text| {
+            text.len() > MAX_FORM_TEXT
+                || [state_dir, real_state.as_str()].iter().any(|state| crate::guard::names_secret_path_in(text, cwd, home, state))
+                || crate::guard::reads_secret_env(text)
+        })
+        .cloned()
 }
 
 /// The request shown to the app for an `Ask` (the shape `opencode_events::permission_request` builds).
@@ -259,91 +297,43 @@ pub fn permission_request(req: &Value) -> Value {
     })
 }
 
-/// Whether `path` (relative to `cwd` when it is) lands outside `cwd` once `..` and symlinks are
-/// resolved. A relative or empty `cwd` cannot be checked, so everything is external. The caller
-/// expands `~` and `$HOME` first.
-pub fn is_external_path(path: &str, cwd: &str) -> bool {
-    if !Path::new(cwd).is_absolute() {
-        return true;
-    }
-    let root = realised(&lexical(cwd, "/"));
-    !realised(&lexical(path, cwd)).starts_with(root)
-}
-
-fn expand_home(text: &str, home: &str) -> String {
-    if home.is_empty() {
-        return text.to_string();
-    }
-    text.replace("${HOME}", home).replace("$HOME", home).replace("~/", &format!("{home}/"))
-}
-
-/// `path` joined to `cwd` when relative, with `.` and `..` folded away and no file access.
-fn lexical(path: &str, cwd: &str) -> PathBuf {
-    let path = Path::new(path);
-    let full = if path.is_absolute() { path.to_path_buf() } else { Path::new(cwd).join(path) };
-    let mut out = PathBuf::new();
-    for part in full.components() {
-        match part {
-            std::path::Component::ParentDir => {
-                out.pop();
+/// Every string of a tool call the secret guard reads: all string leaves of `rawInput` and
+/// `locations` whatever their key, and the `title`. `None` when the input nests deeper than
+/// `MAX_WALK_DEPTH` or holds more than `MAX_WALK_STRINGS` strings: the caller must treat it as a hit.
+fn guarded_texts(call: &Value) -> Option<Vec<String>> {
+    fn walk(value: &Value, depth: usize, out: &mut Vec<String>) -> Option<()> {
+        match value {
+            Value::String(text) => {
+                if out.len() >= MAX_WALK_STRINGS {
+                    return None;
+                }
+                out.push(text.clone());
             }
-            std::path::Component::CurDir => {}
-            other => out.push(other.as_os_str()),
-        }
-    }
-    out
-}
-
-/// Symlinks followed through the longest part of `path` that exists; the rest is appended as is.
-fn realised(path: &Path) -> PathBuf {
-    let mut tail = Vec::new();
-    let mut cur = path;
-    loop {
-        if let Ok(real) = std::fs::canonicalize(cur) {
-            return tail.into_iter().rev().fold(real, |acc, name| acc.join(name));
-        }
-        match (cur.parent(), cur.file_name()) {
-            (Some(parent), Some(name)) => {
-                tail.push(name);
-                cur = parent;
+            Value::Array(items) => {
+                if depth >= MAX_WALK_DEPTH {
+                    return None;
+                }
+                items.iter().try_for_each(|item| walk(item, depth + 1, out))?;
+                // A command spelled as an argument list reads as one command line too.
+                if !items.is_empty() && items.iter().all(Value::is_string) {
+                    out.push(items.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(" "));
+                }
             }
-            _ => return path.to_path_buf(),
-        }
-    }
-}
-
-/// Every spelling of `text` the guard should look at: expanded, joined to `cwd`, with symlinks resolved.
-fn forms(text: &str, cwd: &str, home: &str) -> Vec<String> {
-    let expanded = expand_home(text, home);
-    if expanded.len() > MAX_FORM_TEXT {
-        return vec![expanded];
-    }
-    let lex = lexical(&expanded, cwd);
-    let mut out = vec![lex.to_string_lossy().into_owned(), realised(&lex).to_string_lossy().into_owned()];
-    if let Ok(real) = std::fs::canonicalize(Path::new(cwd).join(&expanded)) {
-        out.push(real.to_string_lossy().into_owned());
-    }
-    out.push(expanded);
-    out
-}
-
-/// `~/.gemini/antigravity-cli` itself or anything below it, not `antigravity-cli-docs`.
-fn names_token_dir(text: &str) -> bool {
-    text.match_indices(TOKEN_DIR).any(|(at, _)| text[at + TOKEN_DIR.len()..].chars().next().map_or(true, |c| !(c.is_alphanumeric() || matches!(c, '-' | '_' | '.'))))
-}
-
-/// The strings of a tool call the secret guard reads: path-like input fields and `locations`.
-fn guarded_texts(raw_input: &Value, locations: &Value) -> Vec<String> {
-    let mut out = Vec::new();
-    for key in PATH_KEYS {
-        match &raw_input[*key] {
-            Value::String(text) => out.push(text.clone()),
-            Value::Array(list) => out.extend(list.iter().filter_map(Value::as_str).map(str::to_string)),
+            Value::Object(map) => {
+                if depth >= MAX_WALK_DEPTH {
+                    return None;
+                }
+                map.values().try_for_each(|item| walk(item, depth + 1, out))?;
+            }
             _ => {}
         }
+        Some(())
     }
-    out.extend(locations.as_array().into_iter().flatten().filter_map(|l| l["path"].as_str()).map(str::to_string));
-    out
+    let mut out = Vec::new();
+    for part in [&call["title"], &call["rawInput"], &call["locations"]] {
+        walk(part, 0, &mut out)?;
+    }
+    Some(out)
 }
 
 /// A tool input kept whole while small, else its JSON text clipped.
@@ -398,7 +388,7 @@ pub fn parse_update(params: &Value) -> Option<(String, Update)> {
                 let name = update["title"].as_str().filter(|t| !t.is_empty()).unwrap_or(kind);
                 let detail = tool_detail(kind, &update["rawInput"]);
                 let item = tools::tool_call(id, name, detail, tool_status(&update), None);
-                Update::ToolCall { item, paths: guarded_texts(&update["rawInput"], &update["locations"]) }
+                Update::ToolCall { item, paths: guarded_texts(update) }
             }
             None => Update::Ignored,
         },
@@ -698,25 +688,6 @@ mod tests {
             assert!(matches!(verdict(Some(p), false), Verdict::Ask), "{p}");
             assert!(matches!(verdict(Some(p), true), Verdict::Allow), "{p}: bypass with a clean path allows");
         }
-    }
-
-    #[test]
-    fn is_external_path_cases() {
-        assert!(!is_external_path("/home/u/project/a.rs", CWD));
-        assert!(!is_external_path("a.rs", CWD));
-        assert!(!is_external_path("./sub/../a.rs", CWD));
-        assert!(!is_external_path(CWD, CWD));
-        assert!(is_external_path("/home/u/project-two/a.rs", CWD), "a shared prefix is not inside");
-        assert!(is_external_path("../a.rs", CWD));
-        assert!(is_external_path("/etc/passwd", CWD));
-        assert!(is_external_path("sub/../../a.rs", CWD));
-        let root = std::env::temp_dir().join(format!("feiyi-agy-ext-{}", crate::util::new_id()));
-        let (proj, out) = (root.join("project"), root.join("out"));
-        std::fs::create_dir_all(&proj).unwrap();
-        std::fs::create_dir_all(&out).unwrap();
-        std::os::unix::fs::symlink(&out, proj.join("escape")).unwrap();
-        assert!(is_external_path("escape/file", &proj.to_string_lossy()), "a symlink out of the project is external");
-        let _ = std::fs::remove_dir_all(root);
     }
 
     // ---- options (D3; invariant 5) ----
@@ -1187,12 +1158,6 @@ mod tests {
     }
 
     #[test]
-    fn a_relative_or_empty_cwd_makes_every_path_external() {
-        assert!(is_external_path("a.rs", ""));
-        assert!(is_external_path("a.rs", "rel/dir"));
-    }
-
-    #[test]
     fn a_failed_tool_update_carries_its_output_as_the_error() {
         let done = item(json!({ "sessionUpdate": "tool_call_update", "toolCallId": "c", "status": "failed", "rawOutput": { "exit": 2 } }));
         assert_eq!(done["status"], "failed");
@@ -1206,7 +1171,7 @@ mod tests {
         let update = params(json!({ "sessionUpdate": "tool_call", "toolCallId": "c", "status": "completed", "kind": "execute", "rawInput": { "command": "cat notes.txt" } }));
         let Some((_, Update::ToolCall { item: row, paths })) = parse_update(&update) else { panic!() };
         assert_eq!((row["status"].as_str(), row["name"].as_str()), (Some("completed"), Some("execute")), "no title: the kind names the row");
-        assert_eq!(paths, ["cat notes.txt"]);
+        assert_eq!(paths.as_deref(), Some(&["cat notes.txt".to_string()][..]));
     }
 
     #[test]
@@ -1260,8 +1225,113 @@ mod tests {
     #[test]
     fn secret_in_names_the_text_that_holds_the_secret() {
         let texts = vec!["src/a.rs".to_string(), "~/.gemini/antigravity-cli/token".to_string()];
-        assert_eq!(secret_in(&texts, None, CWD, HOME, STATE).as_deref(), Some("~/.gemini/antigravity-cli/token"));
-        assert_eq!(secret_in(&texts[..1], Some("echo $PASEO_ZILONG_API_KEY"), CWD, HOME, STATE).as_deref(), Some("echo $PASEO_ZILONG_API_KEY"));
-        assert_eq!(secret_in(&texts[..1], Some("ls"), CWD, HOME, STATE), None);
+        assert_eq!(secret_in(Some(&texts), CWD, HOME, STATE).as_deref(), Some("~/.gemini/antigravity-cli/token"));
+        let env = vec!["echo $PASEO_ZILONG_API_KEY".to_string()];
+        assert_eq!(secret_in(Some(&env), CWD, HOME, STATE).as_deref(), Some("echo $PASEO_ZILONG_API_KEY"));
+        assert_eq!(secret_in(Some(&texts[..1]), CWD, HOME, STATE), None);
+    }
+
+    fn call(raw_input: Value) -> Value {
+        json!({ "toolCall": { "kind": "other", "rawInput": raw_input } })
+    }
+
+    #[test]
+    fn a_secret_under_any_key_or_nesting_is_rejected() {
+        for raw in [
+            json!({ "target": "~/.gemini/antigravity-cli/token" }),
+            json!({ "a": { "b": [{ "c": "/home/u/.ssh/id_rsa" }] } }),
+            json!({ "files": ["ok.rs", "../.gemini/antigravity-cli/token"] }),
+            json!({ "cmd": "echo $GEMINI_API_KEY" }),
+            json!({ "x": { "y": "cat /home/u/.codex/auth.json" } }),
+            json!({ "command": ["sh", "-c", "env"] }),
+            json!({ "command": ["cat", "/home/u/.ssh/id_rsa"] }),
+            json!({ "command": ["echo", "$ANTHROPIC_API_KEY"] }),
+            json!({ "command": "cd ~/.gemini && cat antigravity-cli/token" }),
+        ] {
+            for bypass in [false, true] {
+                assert_eq!(permission_verdict(&call(raw.clone()), bypass, CWD, HOME, STATE), Verdict::Reject, "{raw} bypass={bypass}");
+            }
+        }
+        let mut titled = call(json!({}));
+        titled["toolCall"]["title"] = json!("Read /home/u/.ssh/id_rsa");
+        assert_eq!(permission_verdict(&titled, true, CWD, HOME, STATE), Verdict::Reject, "the title");
+        let mut located = call(json!({}));
+        located["toolCall"]["locations"] = json!([{ "path": "/home/u/.ssh/id_rsa", "line": 1 }]);
+        assert_eq!(permission_verdict(&located, true, CWD, HOME, STATE), Verdict::Reject, "locations");
+        let fine = call(json!({ "a": { "b": ["x.rs", 5, null] }, "command": ["ls", "-la"] }));
+        assert_eq!(permission_verdict(&fine, true, CWD, HOME, STATE), Verdict::Allow);
+    }
+
+    #[test]
+    fn a_tool_call_the_agent_ran_names_its_nested_strings() {
+        let update = params(json!({ "sessionUpdate": "tool_call", "toolCallId": "c", "title": "t", "rawInput": { "z": { "k": ["a", "b"] } }, "locations": [{ "path": "p" }] }));
+        let Some((_, Update::ToolCall { paths, .. })) = parse_update(&update) else { panic!() };
+        let paths = paths.unwrap();
+        for want in ["t", "a", "b", "a b", "p"] {
+            assert!(paths.iter().any(|p| p == want), "{want} in {paths:?}");
+        }
+    }
+
+    #[test]
+    fn an_input_over_the_bounds_is_rejected_not_skipped() {
+        let mut deep = json!("x");
+        for _ in 0..=MAX_WALK_DEPTH {
+            deep = json!({ "k": deep });
+        }
+        let wide = json!({ "l": vec!["a"; MAX_WALK_STRINGS + 1] });
+        let long = json!({ "content": "a ".repeat(MAX_FORM_TEXT) });
+        for raw in [deep, wide, long] {
+            for bypass in [false, true] {
+                assert_eq!(permission_verdict(&call(raw.clone()), bypass, CWD, HOME, STATE), Verdict::Reject, "bypass={bypass}");
+            }
+        }
+        assert!(guarded_texts(&call(json!({ "l": vec!["a"; MAX_WALK_STRINGS - 1] }))["toolCall"]).is_some(), "just inside the count bound is read");
+        let mut ok = json!("x");
+        for _ in 0..MAX_WALK_DEPTH - 1 {
+            ok = json!({ "k": ok });
+        }
+        assert!(guarded_texts(&call(ok)["toolCall"]).is_some(), "just inside the depth bound is read");
+        let update = params(json!({ "sessionUpdate": "tool_call", "toolCallId": "c", "rawInput": { "l": vec!["a"; MAX_WALK_STRINGS + 1] } }));
+        let Some((_, Update::ToolCall { paths, .. })) = parse_update(&update) else { panic!() };
+        assert!(secret_in(paths.as_deref(), CWD, HOME, STATE).is_some(), "the unasked tool check rejects it too");
+    }
+
+    #[test]
+    fn a_secret_spelled_word_by_word_is_caught() {
+        let root = std::env::temp_dir().join(format!("feiyi-agy-words-{}", crate::util::new_id()));
+        let gem = root.join(".gemini").join("antigravity-cli");
+        let proj = root.join("project");
+        std::fs::create_dir_all(&gem).unwrap();
+        std::fs::create_dir_all(&proj).unwrap();
+        std::fs::write(gem.join("token"), "x").unwrap();
+        std::os::unix::fs::symlink(gem.join("token"), proj.join("link")).unwrap();
+        let home = root.to_string_lossy().into_owned();
+        let at = |cwd: &str, command: &str| permission_verdict(&call(json!({ "command": command })), true, cwd, &home, STATE);
+        let proj = proj.to_string_lossy().into_owned();
+        assert_eq!(at(&proj, "cd ~/.gemini && cat antigravity-cli/token"), Verdict::Reject);
+        assert_eq!(at(&home, "cat .gemini/antigravity-cli/token"), Verdict::Reject, "cwd is the home directory");
+        assert_eq!(at(&proj, "cat link"), Verdict::Reject, "a symlink into the token directory");
+        assert_eq!(at(&proj, "cat README.md"), Verdict::Allow);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn redact_masks_google_tokens_and_refresh_token_values() {
+        for (text, gone) in [
+            ("token ya29.a0AfH6SMBxxxxxxxxxxxx end", "ya29.a0AfH6SMBxxxxxxxxxxxx"),
+            ("key=AIzaSyA1234567890abcdefghijklmnop&x=1", "AIzaSyA1234567890abcdefghijklmnop"),
+            (r#"{"refresh_token": "1//0gRefreshValue-_x", "n": 1}"#, "1//0gRefreshValue-_x"),
+            (r#"{\"refresh_token\":\"1//0gEscaped\",\"a\":1}"#, "1//0gEscaped"),
+            ("refresh_token=abcdef123456&grant=x", "abcdef123456"),
+            ("REFRESH_TOKEN: abcdef123456", "abcdef123456"),
+        ] {
+            let out = redact(text, &[]);
+            assert!(!out.contains(gone) && out.contains(MARK), "{text} -> {out}");
+        }
+        assert_eq!(redact("key=AIzaSyA1234567890abcdefghijklmnop&x=1", &[]), "key=[redacted]&x=1");
+        assert_eq!(redact(r#"{"refresh_token": "abcdef123456", "n": 1}"#, &[]), r#"{"refresh_token": "[redacted]", "n": 1}"#);
+        for plain in ["the refresh_token flow is documented", "AIza", "ya29.", "refresh_token=", "AIza short", "refresh_token: x", "caf\u{e9} ya29"] {
+            assert_eq!(redact(plain, &[]), plain, "{plain}");
+        }
     }
 }

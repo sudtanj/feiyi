@@ -286,12 +286,12 @@ pub fn opencode_config(cfg: &Config) -> Option<String> {
     }
     // A project's opencode.json can override the top-level `permission`; repeating the map under
     // each agent feiyi names (plan is stricter) keeps it from loosening the defaults.
-    let ask = json!({ "bash": "ask", "edit": "ask", "write": "ask", "webfetch": "ask", "read": "ask", "external_directory": "deny" });
+    let ask = json!({ "bash": "ask", "edit": "ask", "write": "ask", "webfetch": "ask", "read": "ask", "external_directory": "ask" });
     let config = json!({
         "permission": ask,
         "agent": {
             "build": { "permission": ask },
-            "plan": { "permission": { "edit": "deny", "write": "deny", "bash": "ask", "webfetch": "ask", "read": "ask", "external_directory": "deny" } },
+            "plan": { "permission": { "edit": "deny", "write": "deny", "bash": "ask", "webfetch": "ask", "read": "ask", "external_directory": "ask" } },
         },
         "mcp": mcp,
     });
@@ -518,11 +518,11 @@ mod tests {
     fn opencode_config_without_mcp_has_permission_only() {
         let cfg = oc_cfg();
         let config = parsed(&cfg);
-        let ask = json!({ "bash": "ask", "edit": "ask", "write": "ask", "webfetch": "ask", "read": "ask", "external_directory": "deny" });
+        let ask = json!({ "bash": "ask", "edit": "ask", "write": "ask", "webfetch": "ask", "read": "ask", "external_directory": "ask" });
         assert_eq!(config["permission"], ask);
         assert_eq!(config["agent"]["build"]["permission"], ask, "a project config cannot loosen the build agent");
         assert_eq!(config["agent"]["plan"]["permission"]["read"], "ask");
-        assert_eq!(config["agent"]["plan"]["permission"]["external_directory"], "deny");
+        assert_eq!(config["agent"]["plan"]["permission"]["external_directory"], "ask");
         assert_eq!(config["agent"]["plan"]["permission"]["edit"], "deny");
         assert_eq!(config["agent"]["plan"]["permission"]["write"], "deny");
         assert!(config.get("mcp").map_or(true, |m| m.as_object().is_some_and(|o| o.is_empty())), "{config}");

@@ -326,11 +326,11 @@ variables.
 
 ## OpenCode security
 
-- Permissions: `OPENCODE_CONFIG_CONTENT` sets `ask` for bash, edit, write, webfetch and read, and `deny` for
-  `external_directory`, for the top level and for the `build` and `plan` agents. The plan mode is read-only. Bypass
+- Permissions: `OPENCODE_CONFIG_CONTENT` sets `ask` for bash, edit, write, webfetch, read and
+  `external_directory`, for the top level and for the `build` and `plan` agents. Outside-project access is prompted in build mode and refused in bypass. The plan mode is read-only. Bypass
   answers `once` for a chat that is in bypass mode and rejects `external_directory` and `doom_loop`; in other modes both
   are asked like any request. Every request, bypass included, is string-matched against the secret-path and
-  secret-variable rules and rejected on a match; a path in a request is also resolved against the chat's directory, so a
+  secret-variable rules and rejected on a match; a path in a request is also resolved against the chat's directory or its git root, so a
   symlink to `auth.json` is caught. This is matching on text, not a sandbox. A guard plugin for OpenCode is not built yet.
 - A project's own `opencode.json` is merged by OpenCode and feiyi cannot switch that off (the documented config options
   have no such switch). The per-agent permissions above stop it from loosening the defaults, but it can still add MCP

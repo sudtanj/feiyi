@@ -8,7 +8,7 @@ use crate::usage::{Counters, Sample};
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
 use std::hash::{Hash, Hasher};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 const MAX_PARTS: usize = 512;
 const MAX_TOOLS: usize = 256;
@@ -480,18 +480,28 @@ fn permission_request(permission: &str, patterns: &[String], command: Option<&st
     })
 }
 
-/// The path `text` names once a relative one is joined to `cwd` and symlinks are followed.
-/// None for a glob, a command or a missing file.
+/// The path `text` names once a relative one is joined to `cwd` or to the git root above it (OpenCode
+/// reports edit and write paths relative to the project worktree) and symlinks are followed. A file
+/// that does not exist yet resolves through its parent directory. None for a command or when
+/// nothing resolves.
 fn resolved_path(text: &str, cwd: &str) -> Option<String> {
     let path = Path::new(text);
-    let full = if path.is_absolute() {
-        path.to_path_buf()
-    } else if cwd.is_empty() {
-        return None;
-    } else {
-        Path::new(cwd).join(path)
-    };
-    std::fs::canonicalize(full).ok().map(|p| p.to_string_lossy().into_owned())
+    let mut bases = Vec::new();
+    if path.is_absolute() {
+        bases.push(PathBuf::new());
+    } else if !cwd.is_empty() {
+        bases.push(PathBuf::from(cwd));
+        if let Some(root) = Path::new(cwd).ancestors().find(|a| a.join(".git").exists()).filter(|root| *root != Path::new(cwd)) {
+            bases.push(root.to_path_buf());
+        }
+    }
+    let fulls: Vec<PathBuf> = bases.iter().map(|b| b.join(path)).collect();
+    let text_of = |p: PathBuf| p.to_string_lossy().into_owned();
+    fulls
+        .iter()
+        .find_map(|f| std::fs::canonicalize(f).ok())
+        .or_else(|| fulls.iter().find_map(|f| Some(std::fs::canonicalize(f.parent()?).ok()?.join(f.file_name()?))))
+        .map(text_of)
 }
 
 /// What to do with a permission request. Anything the secret guard names is rejected, bypass or
@@ -502,10 +512,15 @@ pub fn permission_verdict(permission: &str, patterns: &[String], command: Option
         return Verdict::Reject(format!("{permission} is never allowed in bypass mode"));
     }
     let home = std::env::var("HOME").unwrap_or_default();
+    let real_state = std::fs::canonicalize(state_dir).map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|_| state_dir.to_string());
     for text in patterns.iter().map(String::as_str).chain(command) {
         let text = if home.is_empty() { text.to_string() } else { text.replace("${HOME}", &home).replace("$HOME", &home).replace("~/", &format!("{home}/")) };
-        if crate::guard::names_secret_path(&text, state_dir) || resolved_path(&text, cwd).is_some_and(|real| crate::guard::names_secret_path(&real, state_dir)) {
+        let real = resolved_path(&text, cwd);
+        if crate::guard::names_secret_path(&text, state_dir) || real.as_deref().is_some_and(|r| crate::guard::names_secret_path(r, state_dir) || crate::guard::names_secret_path(r, &real_state)) {
             return Verdict::Reject("that path holds daemon or user secrets".into());
+        }
+        if matches!(permission, "edit" | "write") && real.is_none() {
+            return Verdict::Reject("that path cannot be resolved, so it cannot be checked".into());
         }
         if permission == "bash" && crate::guard::reads_secret_env(&text) {
             return Verdict::Reject("reading secrets from the environment is not allowed".into());
@@ -1256,13 +1271,32 @@ mod tests {
     }
 
     #[test]
+    fn a_link_at_the_git_root_is_caught_from_a_subdirectory_chat() {
+        let dir = std::env::temp_dir().join(format!("feiyi-oc-root-{}", crate::util::new_id()));
+        let auth_dir = dir.join("xdg-data").join("opencode");
+        let (root, sub) = (dir.join("project"), dir.join("project").join("sub"));
+        std::fs::create_dir_all(&auth_dir).unwrap();
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::write(auth_dir.join("auth.json"), "{}").unwrap();
+        std::os::unix::fs::symlink(auth_dir.join("auth.json"), root.join("notes.txt")).unwrap();
+        let (cwd, state) = (sub.to_str().unwrap(), "/home/u/.paseo-lite");
+        let p = |s: &str| vec![s.to_string()];
+        for permission in ["edit", "write", "read"] {
+            assert!(matches!(permission_verdict(permission, &p("notes.txt"), None, true, state, cwd), Verdict::Reject(_)), "{permission} through the git root");
+        }
+        assert!(matches!(permission_verdict("edit", &p("new.txt"), None, true, state, cwd), Verdict::Allow), "a new file in an existing directory");
+        assert!(matches!(permission_verdict("edit", &p("gone/new.txt"), None, true, state, cwd), Verdict::Reject(_)), "an edit that resolves nowhere");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
     fn permission_verdicts() {
         let state = "/home/u/.paseo-lite";
         let reject = |v: Verdict| matches!(v, Verdict::Reject(_));
         let p = |s: &str| vec![s.to_string()];
         assert!(matches!(permission_verdict("bash", &p("ls"), Some("ls"), false, state, ""), Verdict::Ask));
         assert!(matches!(permission_verdict("bash", &p("ls"), Some("ls"), true, state, ""), Verdict::Allow));
-        assert!(matches!(permission_verdict("edit", &p("src/a.rs"), None, false, state, ""), Verdict::Ask));
+        assert!(matches!(permission_verdict("edit", &p("a.rs"), None, false, state, std::env::temp_dir().to_str().unwrap()), Verdict::Ask));
         assert!(reject(permission_verdict("external_directory", &p("/x"), None, true, state, "")));
         assert!(reject(permission_verdict("doom_loop", &[], None, true, state, "")));
         assert!(matches!(permission_verdict("external_directory", &p("/x"), None, false, state, ""), Verdict::Ask), "asked outside bypass");

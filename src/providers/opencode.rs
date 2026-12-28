@@ -309,7 +309,7 @@ impl OpenCode {
         let models = Self::disk_models(&cfg);
         let state = State { models, ..State::default() };
         // Tests only: `PASEO_OPENCODE_TEST_TIMEOUTS=<ms>` shortens both waits; unset, nothing changes.
-        let short = std::env::var("PASEO_OPENCODE_TEST_TIMEOUTS").ok().and_then(|v| v.parse().ok()).map(Duration::from_millis);
+        let short = std::env::var("PASEO_OPENCODE_TEST_TIMEOUTS").ok().and_then(|v| v.parse().ok()).filter(|ms: &u64| *ms > 0).map(Duration::from_millis);
         let (stream_dead, abort_fallback) = (short.unwrap_or(STREAM_DEAD), short.unwrap_or(ABORT_FALLBACK));
         OpenCode { inner: Arc::new(Inner { stream_dead, abort_fallback, cfg, events, start_lock: tokio::sync::Mutex::new(()), state: Mutex::new(state) }) }
     }

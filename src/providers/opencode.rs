@@ -1133,7 +1133,14 @@ mod tests {
         let err = pick_port(Some(busy)).unwrap_err();
         assert!(err.contains(&busy.to_string()) && err.contains("PASEO_OPENCODE_PORT"), "{err}");
         drop(held);
-        assert_eq!(pick_port(Some(busy)).unwrap(), busy);
+        // A parallel test can take the freed port (macOS reuses ephemeral ports fast), so try a few.
+        let rebound = (0..5).any(|_| {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let p = l.local_addr().unwrap().port();
+            drop(l);
+            pick_port(Some(p)) == Ok(p)
+        });
+        assert!(rebound, "a freed port is never picked");
         let picked = pick_port(None).unwrap();
         assert!(picked > 0 && std::net::TcpListener::bind(("127.0.0.1", picked)).is_ok());
     }

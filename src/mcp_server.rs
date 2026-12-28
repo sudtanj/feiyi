@@ -719,6 +719,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "linux")]
     fn the_opencode_server_gets_proc_details() {
         let v = add_proc_info(json!({ "opencode": { "pid": std::process::id() }, "codex": { "pid": null } }));
         let oc = &v["opencode"];

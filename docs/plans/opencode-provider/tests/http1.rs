@@ -1,0 +1,188 @@
+// Goes into src/http1.rs (new file, step 2). Signatures are the ones in plan section 3.1.
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    const CAP: u64 = 1 << 20;
+
+    fn xorshift(state: &mut u64) -> u64 {
+        *state ^= *state << 13;
+        *state ^= *state >> 7;
+        *state ^= *state << 17;
+        *state
+    }
+
+    fn parse(raw: &[u8]) -> Result<(u16, Vec<u8>), String> {
+        parse_response(raw, CAP, Truncation::KeepWhole)
+    }
+
+    #[test]
+    fn plain_chunked_and_empty_bodies() {
+        assert_eq!(parse(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok").unwrap(), (200, b"ok".to_vec()));
+        let chunked = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n";
+        assert_eq!(parse(chunked).unwrap(), (200, b"hello world".to_vec()));
+        let mixed = b"HTTP/1.1 200 OK\r\ntransfer-encoding: Chunked\r\n\r\n3;ext=1\r\nabc\r\n0\r\n\r\n";
+        assert_eq!(parse(mixed).unwrap(), (200, b"abc".to_vec()));
+        assert_eq!(parse(b"HTTP/1.1 204 No Content\r\n\r\n").unwrap(), (204, Vec::new()));
+        assert!(parse(b"").is_err() && parse(b"garbage").is_err());
+    }
+
+    #[test]
+    fn head_limits_and_status_line() {
+        let mut huge = b"HTTP/1.1 200 OK\r\n".to_vec();
+        huge.extend(std::iter::repeat(b'a').take(70 * 1024));
+        huge.extend_from_slice(b": x\r\n\r\n");
+        assert!(parse(&huge).is_err(), "head over 64 KiB");
+        assert!(parse(b"HTTP/1.1 200 OK\r\nContent-Length: 2").is_err(), "no end of head");
+        for bad in ["HTTP/1.1 20", "FOO 200", "HTTP/1.1 abc", "HTTP/1.1 2000", "HTTP/2.0 200", "200"] {
+            assert!(parse(format!("{bad}\r\n\r\n").as_bytes()).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn hostile_headers_are_rejected() {
+        let cases: [&[u8]; 7] = [
+            b"HTTP/1.1 200 OK\r\nX-A: b\nX-B: c\r\n\r\nok",
+            b"HTTP/1.1 200 OK\r\nX-A: b\0c\r\n\r\nok",
+            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nTransfer-Encoding: chunked\r\n\r\nok",
+            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\nok",
+            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nContent-Length: 3\r\n\r\nok",
+            b"HTTP/1.1 200 OK\r\nContent-Length: abc\r\n\r\nok",
+            b"HTTP/1.1 200 OK\r\nContent-Length: -1\r\n\r\nok",
+        ];
+        for raw in cases {
+            assert!(parse(raw).is_err(), "{}", String::from_utf8_lossy(raw).escape_debug());
+        }
+    }
+
+    #[test]
+    fn chunk_sizes_are_checked() {
+        let with = |size: &str| format!("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{size}\r\nabc\r\n0\r\n\r\n");
+        assert!(parse(with("ffffffffffffffffff").as_bytes()).is_err(), "17 hex digits");
+        assert!(parse(with("ffffffffffffffff").as_bytes()).is_err(), "u64::MAX is over the cap");
+        assert!(parse(with("-3").as_bytes()).is_err() && parse(with("zz").as_bytes()).is_err() && parse(with("").as_bytes()).is_err());
+        assert!(parse_response(with("100").as_bytes(), 16, Truncation::KeepWhole).is_err(), "larger than the remaining cap");
+        let missing_crlf = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabcXX0\r\n\r\n";
+        assert!(parse(missing_crlf).is_err(), "a chunk not followed by CRLF");
+    }
+
+    #[test]
+    fn remaining_cap_counts_bytes_already_produced() {
+        let two = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n8\r\naaaaaaaa\r\n8\r\nbbbbbbbb\r\n0\r\n\r\n";
+        assert!(parse_response(two, 10, Truncation::Error).is_err());
+        assert_eq!(parse_response(two, 16, Truncation::Error).unwrap().1.len(), 16);
+    }
+
+    #[test]
+    fn truncation_modes_differ_on_a_cut_off_stream() {
+        let cut = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n9\r\nshort";
+        assert_eq!(parse_response(cut, CAP, Truncation::KeepWhole).unwrap(), (200, b"abc".to_vec()));
+        assert!(parse_response(cut, CAP, Truncation::Error).is_err());
+        let short = b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nabc";
+        assert_eq!(parse_response(short, CAP, Truncation::KeepWhole).unwrap().1, b"abc");
+        assert!(parse_response(short, CAP, Truncation::Error).is_err());
+        let over = b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n0123456789";
+        assert_eq!(parse_response(over, 4, Truncation::KeepWhole).unwrap().1, b"0123", "truncates at the cap");
+        assert!(parse_response(over, 4, Truncation::Error).is_err());
+    }
+
+    #[test]
+    fn dechunk_handles_multibyte_and_garbage() {
+        assert_eq!(dechunk("2\r\n\u{e9}\r\n0\r\n\r\n".as_bytes(), CAP, Truncation::KeepWhole).unwrap(), "\u{e9}".as_bytes());
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        for _ in 0..2000 {
+            let len = (xorshift(&mut seed) % 64) as usize;
+            let bytes: Vec<u8> = (0..len).map(|_| b"0123456789abcdefABCDEF;\r\n xz\0"[(xorshift(&mut seed) % 29) as usize]).collect();
+            for mode in [Truncation::KeepWhole, Truncation::Error] {
+                let _ = dechunk(&bytes, 64, mode);
+            }
+            let mut raw = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
+            raw.extend_from_slice(&bytes);
+            let _ = parse_response(&raw, 64, Truncation::Error);
+        }
+    }
+
+    #[test]
+    fn chunked_round_trip_for_any_split() {
+        let mut seed = 42u64;
+        for _ in 0..300 {
+            let body: Vec<u8> = (0..xorshift(&mut seed) % 200).map(|_| (xorshift(&mut seed) % 256) as u8).collect();
+            let mut raw = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
+            let mut rest = &body[..];
+            while !rest.is_empty() {
+                let take = (1 + xorshift(&mut seed) as usize % 40).min(rest.len());
+                raw.extend_from_slice(format!("{:x}\r\n", take).as_bytes());
+                raw.extend_from_slice(&rest[..take]);
+                raw.extend_from_slice(b"\r\n");
+                rest = &rest[take..];
+            }
+            raw.extend_from_slice(b"0\r\n\r\n");
+            assert_eq!(parse_response(&raw, CAP, Truncation::Error).unwrap().1, body);
+        }
+    }
+
+    #[test]
+    fn split_head_reports_where_the_body_starts() {
+        let raw = b"HTTP/1.1 200 OK\r\nA: b\r\nC: d\r\n\r\nbody";
+        let head = split_head(raw).unwrap();
+        assert_eq!(head.status, 200);
+        assert_eq!(&raw[head.body_start..], b"body");
+        assert!(head.headers.iter().any(|(k, v)| k.eq_ignore_ascii_case("c") && v == "d"));
+    }
+
+    #[test]
+    fn build_request_writes_host_and_close_and_rejects_injection() {
+        let ok = build_request("POST", "/session?directory=%2Ftmp", "127.0.0.1:4096", &[("Authorization", "Basic abc")], Some(b"{}")).unwrap();
+        let text = String::from_utf8(ok).unwrap();
+        assert!(text.starts_with("POST /session?directory=%2Ftmp HTTP/1.1\r\n"), "{text}");
+        assert!(text.contains("Host: 127.0.0.1:4096\r\n") && text.contains("Connection: close\r\n") && text.contains("Content-Length: 2\r\n"), "{text}");
+        assert!(text.ends_with("\r\n\r\n{}"));
+        for bad in ["a\rb", "a\nb", "a\0b"] {
+            assert!(build_request(bad, "/x", "127.0.0.1:1", &[], None).is_err(), "method {bad:?}");
+            assert!(build_request("GET", bad, "127.0.0.1:1", &[], None).is_err(), "path {bad:?}");
+            assert!(build_request("GET", "/x", "127.0.0.1:1", &[(bad, "v")], None).is_err(), "header name {bad:?}");
+            assert!(build_request("GET", "/x", "127.0.0.1:1", &[("X", bad)], None).is_err(), "header value {bad:?}");
+            assert!(build_request("GET", "/x", "127.0.0.1:1", &[("Authorization", bad)], None).is_err(), "authorization {bad:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn exchange_stops_at_the_cap_instead_of_buffering_a_huge_body() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = s.read(&mut buf).await;
+            let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 20971520\r\n\r\n").await;
+            let chunk = vec![b'x'; 64 * 1024];
+            for _ in 0..320 {
+                if s.write_all(&chunk).await.is_err() {
+                    return;
+                }
+            }
+        });
+        let mut s = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let request = build_request("GET", "/", &format!("127.0.0.1:{port}"), &[], None).unwrap();
+        let result = exchange(&mut s, &request, 1 << 20, Duration::from_secs(10)).await;
+        assert!(result.is_err(), "a 20 MiB body over a 1 MiB cap is an error");
+        let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn exchange_times_out_on_a_silent_server() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let _keep = tokio::spawn(async move {
+            let (_s, _) = listener.accept().await.unwrap();
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+        let mut s = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let request = build_request("GET", "/", &format!("127.0.0.1:{port}"), &[], None).unwrap();
+        let started = std::time::Instant::now();
+        assert!(exchange(&mut s, &request, CAP, Duration::from_millis(200)).await.is_err());
+        assert!(started.elapsed() < Duration::from_secs(3));
+    }
+}

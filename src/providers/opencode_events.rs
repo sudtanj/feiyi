@@ -228,6 +228,10 @@ impl Tracker {
             }
             self.info(info, &mut out);
             let id = s(info, "id");
+            // Tool and step-finish parts carry no role check: earlier turns' would be booked again.
+            if id.as_deref().and_then(|id| self.is_assistant(id)) != Some(true) {
+                continue;
+            }
             for part in message["parts"].as_array().into_iter().flatten() {
                 self.part(part, id.as_deref(), &mut out);
             }
@@ -1051,6 +1055,24 @@ mod tests {
         assert!(texts(&again, "assistant_message").is_empty() && spend(&again).is_empty(), "nothing repeats");
         assert_eq!(texts(&t.apply_messages(&messages("Hello!")), "assistant_message"), ["!"]);
         assert!(spend(&t.apply(&finish("s", json!({ "input": 4, "output": 1 }), Some(0.5)))).is_empty(), "the part id was already booked");
+    }
+
+    #[test]
+    fn apply_messages_skips_the_parts_of_earlier_turns() {
+        let earlier = |id: &str| {
+            json!({ "info": { "id": id, "sessionID": SID, "role": "assistant", "time": { "created": 1 } },
+                    "parts": [{ "id": "old-s", "sessionID": SID, "messageID": id, "type": "step-finish", "tokens": { "input": 9, "output": 9 }, "cost": 9.0 },
+                              { "id": "old-t", "sessionID": SID, "messageID": id, "type": "tool", "callID": "old", "tool": "bash", "state": { "status": "completed", "input": {}, "output": "x" } }] })
+        };
+        let current = json!({ "info": { "id": "m9", "sessionID": SID, "role": "assistant", "time": { "created": 100_000 }, "providerID": "prov", "modelID": "mod" },
+            "parts": [{ "id": "s", "sessionID": SID, "messageID": "m9", "type": "step-finish", "tokens": { "input": 4, "output": 1 }, "cost": 0.5 }] });
+        let mut t = Tracker::new(SID, 100_000, "prov/mod", false);
+        t.apply(&busy(SID));
+        let steps = t.apply_messages(&json!([earlier("m1"), current]));
+        let got = spend(&steps);
+        assert_eq!(got.len(), 1, "{steps:?}");
+        assert_eq!(got[0].1.input, 4);
+        assert!(!steps.iter().any(|s| matches!(s, Step::Timeline(_))), "an old tool row is not replayed");
     }
 
     // ---- usage (AC 39-42, invariant 2) ----

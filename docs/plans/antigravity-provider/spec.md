@@ -87,7 +87,7 @@ The user installs `agy`, then either runs `agy login --no-browser` as the daemon
 
 ### What happens on switch
 
-Antigravity is the fourth CLI in the FIFO queue. When the next turn needs another CLI, running turns finish, the active CLI shuts down, then the next cold-starts. For antigravity, shutdown kills the `agy acp` process group. Model listing never starts `agy` while another CLI is active; it serves the disk cache, or an empty list with "Start an Antigravity chat to load models". A mode change into or out of bypass between turns restarts the process, because `--dangerously-skip-permissions` is a launch flag. The chat shows the normal "starting" state.
+Antigravity is the fourth CLI in the FIFO queue. When the next turn needs another CLI, running turns finish, the active CLI shuts down, then the next cold-starts. For antigravity, shutdown kills the `agy acp` process group. Model listing never starts `agy` while another CLI is active; it serves the disk cache, or an empty list with "Start an Antigravity chat to load models". A mode change never restarts the process (criterion 29). With one active process, a chat in a different project directory restarts it between turns (criterion 10), and the chat shows the normal "starting" state.
 
 ## Acceptance criteria
 
@@ -110,7 +110,7 @@ Antigravity is the fourth CLI in the FIFO queue. When the next turn needs anothe
 
 ### Process lifecycle
 
-10. WHEN the first antigravity turn runs THE SYSTEM SHALL spawn one `agy acp` with `--disable-telemetry`, in its own process group, in a neutral directory that is not the user's home, and SHALL treat it as ready after `initialize` returns.
+10. WHEN the first antigravity turn runs THE SYSTEM SHALL spawn one `agy acp` with `--disable-telemetry`, in its own process group, with the project directory of the agent whose turn starts it as cwd, and SHALL treat it as ready after `initialize` returns. WHEN `PASEO_ANTIGRAVITY_MAX_ACTIVE` is 1 and the next agent's directory differs from the one the process was spawned in THE SYSTEM SHALL restart the process between turns, until the release gate shows that a session's cwd is honoured. (amended after critic review)
 11. WHEN `agy` is spawned THE SYSTEM SHALL NOT pass `--process-per-session`, and SHALL NOT keep more than one live `agy` process, counting the old one until its group is gone.
 12. WHEN the child does not answer `initialize` within 30 seconds THE SYSTEM SHALL kill its group, fail the turn with the last 2 KiB of stderr, and let the next turn start it again. (error)
 13. WHEN the child is spawned THE SYSTEM SHALL apply the same niceness, I/O priority, OOM score and file size limit as the other CLIs through `deprioritize`.
@@ -120,7 +120,7 @@ Antigravity is the fourth CLI in the FIFO queue. When the next turn needs anothe
 
 ### Environment and sign-in
 
-17. WHEN the child is spawned THE SYSTEM SHALL give it the standard allowlist (`PATH`, `HOME`, `LANG`, `LC_*`, `TERM`, `TMPDIR`, `XDG_*`, `USER`, `SHELL`, proxy and CA variables, `GH_TOKEN`) plus `AGY_CLI_DISABLE_AUTO_UPDATE=true` (the literal `true`), and `AGY_CLI_FORCE_FILE_TOKEN_STORAGE`, `GEMINI_API_KEY` and `AGY_ADC_AUTH` only when set in the daemon's environment.
+17. WHEN the child is spawned THE SYSTEM SHALL give it the standard allowlist (`PATH`, `HOME`, `LANG`, `LC_*`, `TERM`, `TMPDIR`, `XDG_*`, `USER`, `SHELL`, proxy and CA variables, `GH_TOKEN`) plus `AGY_CLI_DISABLE_AUTO_UPDATE=true` (the literal `true`), and `AGY_CLI_FORCE_FILE_TOKEN_STORAGE`, `GEMINI_API_KEY`, `AGY_ADC_AUTH` and `DBUS_SESSION_BUS_ADDRESS` only when set in the daemon's environment. `agy --version` runs with the same environment.
 18. WHEN the daemon starts or stops `agy` THE SYSTEM SHALL NOT create, edit or delete any file under `~/.gemini/antigravity-cli`. (QA compares modification times before and after.)
 19. WHEN `session/new` or `initialize` reports that authentication is required THE SYSTEM SHALL fail the turn with the sign-in message and SHALL NOT call `authenticate` with any credential feiyi invented. (error)
 20. WHEN `GEMINI_API_KEY` is set THE SYSTEM SHALL keep its value out of the daemon log, error text, the stderr tail, `debug_status`, `daemon_status` and `agent_processes`. (error: any printed value fails)
@@ -137,8 +137,8 @@ Antigravity is the fourth CLI in the FIFO queue. When the next turn needs anothe
 25. WHEN the cache file cannot be parsed THE SYSTEM SHALL ignore it and rebuild without failing. (error)
 26. WHEN the `model` option is absent THE SYSTEM SHALL return an empty list and let a turn without a model run on `agy`'s own default. (error)
 27. WHEN a turn names a model id not in the current list THE SYSTEM SHALL fail the turn before `session/prompt`, naming the id. (error)
-28. WHEN a turn starts in `default`, `acceptEdits` or `plan` THE SYSTEM SHALL call `session/set_mode` with `default`, `accept-edits` or `plan`, and WHEN the agent's mode is unchanged THE SYSTEM SHALL NOT call it again. (boundary)
-29. WHEN the mode is `bypassPermissions` THE SYSTEM SHALL launch `agy acp` with `--dangerously-skip-permissions`, and WHEN a turn for a non-bypass agent is next THE SYSTEM SHALL restart the process without that flag before the turn runs. A process launched with the flag SHALL NOT serve a non-bypass agent.
+28. WHEN a session is created or loaded THE SYSTEM SHALL call `session/set_mode` with `default`, `accept-edits` or `plan` for the agent's mode (`bypassPermissions` sends `default`) whatever mode `agy` reports as its own, read the mode back, and fail the turn naming both modes if it differs. WHEN the agent's mode is unchanged on a later turn of a loaded session THE SYSTEM SHALL NOT call it again. A mode changed while a turn runs applies to the next turn. (boundary; amended after critic review)
+29. WHEN the mode is `bypassPermissions` THE SYSTEM SHALL NOT pass `--dangerously-skip-permissions` and SHALL auto-allow `session/request_permission` after the secret-guard verdict. No restart follows a mode change. (superseded by the lead: replaces the launch-flag rule)
 
 ### Turns, streaming and cancel
 
@@ -161,12 +161,12 @@ Antigravity is the fourth CLI in the FIFO queue. When the next turn needs anothe
 43. WHEN the user denies THE SYSTEM SHALL reply with the Deny option and the turn SHALL continue to its end, the tool row shown as failed.
 44. WHEN the turn is canceled or the process dies with a request pending THE SYSTEM SHALL drop it, clear the app's prompt, and ignore a later app reply without error. (error)
 45. WHEN a request names a path or variable matching the secret guard, including the agy token file directory and `~/.gemini/antigravity-cli`, THE SYSTEM SHALL reject it in every mode. (error)
-46. WHEN the mode is bypass and a `tool_call` update shows a secret-guard match THE SYSTEM SHALL send `session/cancel`, fail the turn naming the guarded path, and log it. `agy` runs bypass tools without asking, so this check is best effort and the README says so.
+46. WHEN the mode is bypass and a `tool_call` update shows a secret-guard match THE SYSTEM SHALL send `session/cancel`, fail the turn naming the guarded path, and log it. `agy` runs reads and some other tools without a permission request, so reads are unguarded and this check is best effort, and the README says so. WHEN a request names a path outside the session directory in a mode other than bypass THE SYSTEM SHALL ask the app, never auto-allow. (amended after critic review)
 
 ### Usage
 
 47. WHEN a `session/prompt` response or update carries cumulative `input_tokens`, `output_tokens`, `thinking_tokens` or `cache_read_tokens` THE SYSTEM SHALL book the difference from the value before the turn to the ledger under provider `antigravity` and the turn's model, with cost 0.
-48. WHEN a cumulative counter is lower than the stored value (a reloaded session) THE SYSTEM SHALL book the new value as the turn's amount, never a negative. (boundary)
+48. WHEN the first cumulative reading arrives after a `session/load` or a process start THE SYSTEM SHALL treat it as a baseline and book nothing, and WHEN a later reading is lower than the stored one THE SYSTEM SHALL re-baseline and book nothing, never a negative. Updates replayed during `session/load` SHALL NOT be counted. (boundary; amended after critic review)
 49. WHEN ACP exposes no usage fields THE SYSTEM SHALL book no rows, cost 0, and not fail the turn. (error)
 
 ### MCP
@@ -177,13 +177,24 @@ Antigravity is the fourth CLI in the FIFO queue. When the next turn needs anothe
 
 ### Memory
 
-53. WHEN the child's resident memory exceeds the agent budget (the `PASEO_AGENT_MB` share for one agent) at the end of a turn and no turn is running THE SYSTEM SHALL kill the group, and the next turn SHALL resume through `session/load`. A process with a turn running SHALL NOT be killed for memory. (boundary)
+53. WHEN the child exits with signal 9 or code 137 THE SYSTEM SHALL fail the turn with a message that says Antigravity was probably out of memory. THE SYSTEM SHALL NOT restart or kill the process because of its memory use; idle kill (criterion 14) is the only memory control and `PASEO_AGENT_MB` stays a capacity estimate. (amended by the lead: the RSS restart rule is dropped)
 54. WHEN `agent_processes` is asked THE SYSTEM SHALL list the `agy acp` pid, memory, threads and idle time.
-55. WHEN the release gate runs THE SYSTEM SHALL have a recorded RSS of `agy acp` on a 1 GB box after 1 turn and after 20 turns, noted in the README next to the idle-cost sentence.
+55. WHEN the release gate runs THE SYSTEM SHALL have a recorded RSS of `agy acp` on a 1 GB box after 1 turn and after 20 turns with nothing killing it (idle kill off), and SHALL hold the release above 600 MB, noted in the README next to the idle-cost sentence.
 
 ### Documentation
 
 56. WHEN the change is merged THE SYSTEM SHALL have a README that names Antigravity as the fourth provider, extends the "One CLI at a time" row, covers the idle cost, lists four variables, the sign-in steps, the keyring flag, the bypass limit of criterion 46, and what Antigravity lacks.
+
+### Added after critic review
+
+57. WHEN the user presses stop while the turn is in the version gate, `initialize`, `session/new`, `session/load`, `session/set_model` or `session/set_mode` THE SYSTEM SHALL end the turn as canceled without sending `session/prompt`. WHEN stop is pressed before TurnStarted THE SYSTEM SHALL free the slot with no TurnCompleted or TurnFailed.
+58. WHEN `session/new`, `session/load`, `session/set_model` or `session/set_mode` gets no answer in 30 seconds THE SYSTEM SHALL kill the group and fail the turn naming the method. (error)
+59. WHEN a permission reply cannot be written THE SYSTEM SHALL fail the turn and kill the group, and WHEN the app leaves a permission request unanswered for 10 minutes THE SYSTEM SHALL reply `cancelled`, cancel the turn and clear the app's prompt. (error)
+60. WHEN a `session/update` arrives for a turn whose `session/prompt` has not been sent yet, or has already answered, THE SYSTEM SHALL drop it, so history replayed by `session/load` never reaches the timeline.
+61. WHEN a turn is silent for 10 minutes THE SYSTEM SHALL log one warning and add one timeline notice, and SHALL NOT kill the process. (boundary)
+62. WHEN a line on stdout exceeds 8 MiB THE SYSTEM SHALL discard it up to its newline, log its length only, and keep reading. (boundary)
+63. WHEN a hung prompt is abandoned after stop and another agent's turn is running THE SYSTEM SHALL end only the hung turn and kill the group when no turn remains. (boundary)
+64. WHEN the next turn is for another CLI THE SYSTEM SHALL start it only after the stopping CLI's group is gone, including when the switch and the stop happen in the same queue pass, for OpenCode, Codex and Antigravity alike.
 
 ## Edge cases
 
@@ -194,7 +205,7 @@ The feiyi-edge-cases checklist, answered for this change.
 - Time and concurrency: two agents on one process route by session id (criterion 38). Every request except `session/prompt` has a 30-second timeout; a prompt has none and ends on the reply, cancel or child exit. A stdout reader and a stderr reader run separately so a full stderr pipe cannot block the child. Notifications after the prompt reply are ignored for the ended turn. Requests carry increasing integer ids; a response to an unknown id is dropped.
 - Resources: one child, one reader pair, a 2 KiB stderr ring. Tool output clips at the existing 16 KiB. Memory is the main risk (assumption 5, criterion 53). Disk: only the model cache file is written; a failed write is logged and ignored.
 - Permissions and trust: the child runs as the daemon user with an allowlisted environment. The token file and `~/.gemini/antigravity-cli` join the secret guard. The agent directory comes from the stored agent record, not the app's request. The child holds no listening socket, which is better than OpenCode's HTTP server, so no password question arises.
-- Switching modes mid-chat: criterion 29 restarts the process, so the first turn after a bypass switch pays a cold start and `session/load`. With a cap of 1 process, agents in different bypass states take turns instead of running together.
+- Switching modes mid-chat: no restart (criterion 29); the new mode applies from the next turn (criterion 28). Agents in different project directories take turns and each switch pays a cold start (criterion 10).
 - UI states: the empty model list shows the note above, loading is the normal cold-start state, and failures use the messages above. A disabled state is not needed.
 - Closed binary: wire shapes may differ from ACP examples. Unexpected shapes are skipped (criterion 39). One end-to-end test against the real binary stays out of the default run.
 
@@ -220,19 +231,19 @@ Not built in this change:
 ## Risks
 
 1. Wire shapes unverified. Mitigation: skip unexpected events, test with a fake agent, run one real-binary test before release.
-2. Memory on a 1 GB box. Baseline 250 to 450 MB plus a leak upstream. Mitigation: one process, idle kill at 120 seconds, restart between turns above budget, measured release gate (criterion 55). If the figure is above the budget, ship with a README warning or hold the release.
-3. Bypass cannot be guarded. `--dangerously-skip-permissions` removes the requests the guard relies on. Criterion 46 only reacts after a tool call starts, so a command may already have run. Same risk class as Claude's bypass, with the same warning text.
+2. Memory on a 1 GB box. Baseline 250 to 450 MB plus a leak upstream. Mitigation: one process, idle kill at 120 seconds as the only control, measured release gate over 20 unkilled turns (criterion 55). If the figure is above 600 MB, hold the release.
+3. Reads and some other tools run inside `agy` without a permission request, so the secret guard cannot see them. Criterion 46 reacts only after a tool call starts. The README says so.
 4. Closed source and fast releases. A new `agy` version can change ACP behavior. Mitigation: version gate, protocol check, README states the tested version.
 5. Sign-in friction on a headless host: the pasted code and the keyring flag are easy to miss. Mitigation: the error message names both.
 6. Cost 0 hides real quota use, so the Usage screen shows tokens but no spend. The README says so.
-7. Cold start on every switch, plus a restart when the bypass state changes.
+7. Cold start on every switch, plus a restart when the next chat's directory differs (criterion 10).
 8. The adoption hypothesis may be wrong (see metric).
 
 ## Open questions
 
 The lead can answer after the build starts; defaults apply until then.
 
-1. Bypass guard: with the launch flag, feiyi cannot see requests. Alternative: do not use the flag and auto-allow `session/request_permission` in bypass mode as the OpenCode provider does. That avoids restarts and keeps the guard exact. Default: the lead's flag decision stands, criterion 46 applies, and the engineer reports if the alternative is simpler.
+1. Bypass guard: decided by the lead. No launch flag; bypass auto-allows after the guard (criterion 29).
 2. Does `agy acp` support several concurrent sessions on one connection? Default: `_MAX_ACTIVE` is 1 until the engineer shows it does.
 3. Does ACP from `agy` expose usage fields and a `model` config option? Default: if not, empty model list and no ledger rows (criteria 26 and 49).
 4. How does `agy` accept a system prompt? Default: text before the first user message (criterion 41), which will repeat in transcripts.

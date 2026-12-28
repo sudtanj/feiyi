@@ -89,7 +89,7 @@ what changes if the answer differs from the plan. Tick the box once the observat
   the release, or restart the process after N turns (new code in the reaper).
 - [ ] 12. Helpers that leave the `agy acp` process group. Close: after turn 3, compare `pgrep -f agy` with the group
   list from `ps -o pgid= -g`; look for processes whose parent chain reaches `agy acp` but whose pgid differs. If any exist:
-  the shutdown descendant scan in `src/proc.rs` becomes the main path, not the fallback.
+  the shutdown descendant scan in `src/providers/proc.rs` becomes the main path, not the fallback.
 - [ ] 13. Whether a session's `cwd` (not the process cwd) is honoured for tools and file access. Close: start the process
   in directory A, create a session with `cwd` B, ask the agent for `pwd` and to read a file in B. If honoured: remove the
   restart-on-directory-change rule (S-4) and the README sentence about it.

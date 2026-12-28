@@ -3185,6 +3185,24 @@ mod opencode_e2e {
         std::process::exit(1)
     }
 
+    static TERMED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+    extern "C" fn on_term(_: libc::c_int) {
+        TERMED.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Ignore SIGTERM for one second, then exit.
+    fn die_slowly() {
+        unsafe { libc::signal(libc::SIGTERM, on_term as extern "C" fn(libc::c_int) as libc::sighandler_t) };
+        std::thread::spawn(|| {
+            while !TERMED.load(std::sync::atomic::Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            std::thread::sleep(Duration::from_secs(1));
+            std::process::exit(0)
+        });
+    }
+
     async fn serve(port: u16, scenario: String, log: PathBuf) {
         let dir = log.parent().unwrap().to_path_buf();
         match scenario.as_str() {
@@ -3199,6 +3217,9 @@ mod opencode_e2e {
                 std::process::exit(1)
             }
             _ => {}
+        }
+        if scenario == "slow_term" {
+            die_slowly();
         }
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await.expect("bind 127.0.0.1");
         println!("opencode server listening on http://127.0.0.1:{port}");
@@ -4192,7 +4213,8 @@ FAKE_OPENCODE_ARGS="$*" FAKE_OPENCODE_SCENARIO='@SCENARIO@' FAKE_OPENCODE_LOG="$
 
     #[tokio::test]
     async fn opencode_port_race_retries_then_gives_up() {
-        let d = start_opencode(unique_dir("ocrace"), "inuse_always", false, &[]);
+        // Keep-warm off: its own warm-up would add a second round of spawns once the tick finds the server down.
+        let d = start_opencode(unique_dir("ocrace"), "inuse_always", false, &[("PASEO_OPENCODE_KEEP_WARM", "false")]);
         let mut ws = connect(d.port).await;
         hello(&mut ws, None).await;
         let (_, end) = chat(&mut ws, &d.dir.join("work"), "build", "hi").await;
@@ -4323,6 +4345,30 @@ FAKE_OPENCODE_ARGS="$*" FAKE_OPENCODE_SCENARIO='@SCENARIO@' FAKE_OPENCODE_LOG="$
         create_agent_with(&mut ws, json!({ "provider": "codex", "cwd": cwd.to_string_lossy(), "modeId": "full-access" }), "next").await;
         assert!(read(&d.dir, "saw").contains("codex: claude=gone opencode=gone"), "{}", read(&d.dir, "saw"));
         assert!(group_members(pgid).is_empty(), "{:?}", group_members(pgid));
+    }
+
+    /// The leader ignores SIGTERM for a second, so the group is still dying when the next turn is queued.
+    async fn slow_term_hands_over(provider: &str, mode: &str, expect: &str) {
+        let dir = unique_dir(&format!("ocslow{provider}"));
+        let (claude, codex) = wrappers(&dir);
+        let bins = [("PASEO_CLAUDE_BIN", claude.to_str().unwrap()), ("PASEO_CODEX_BIN", codex.to_str().unwrap())];
+        let d = start_opencode(dir, "slow_term", false, &bins);
+        let mut ws = connect(d.port).await;
+        hello(&mut ws, None).await;
+        let cwd = d.dir.join("work");
+        chat(&mut ws, &cwd, "build", "hi").await;
+        create_agent_with(&mut ws, json!({ "provider": provider, "cwd": cwd.to_string_lossy(), "modeId": mode }), "next").await;
+        assert!(read(&d.dir, "saw").contains(expect), "{}", read(&d.dir, "saw"));
+    }
+
+    #[tokio::test]
+    async fn opencode_slow_to_die_holds_claude_back() {
+        slow_term_hands_over("claude", "bypassPermissions", "claude: opencode=gone codex=gone").await;
+    }
+
+    #[tokio::test]
+    async fn opencode_slow_to_die_holds_codex_back() {
+        slow_term_hands_over("codex", "full-access", "codex: claude=gone opencode=gone").await;
     }
 
     async fn group_dies(how: &str, launcher: bool) {

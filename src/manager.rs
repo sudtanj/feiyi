@@ -67,11 +67,6 @@ fn may_start(active: Option<&str>, cli: &str) -> bool {
     }
 }
 
-/// A turn for another CLI waits while the OpenCode process group is still being killed.
-fn must_wait_for_opencode(next_cli: &str, opencode_stopping: bool) -> bool {
-    next_cli != "opencode" && opencode_stopping
-}
-
 /// The mode on `provider` closest to `mode` from the other provider.
 fn equivalent_mode<'a>(mode: &'a str, provider: &str) -> &'a str {
     match (mode, provider) {
@@ -385,7 +380,7 @@ impl Manager {
         self.codex.shutdown();
         self.opencode.shutdown();
         // The group kill escalates to SIGKILL after 3 s; leave only once it is done.
-        let stop_by = Instant::now() + Duration::from_secs(3);
+        let stop_by = Instant::now() + Duration::from_secs(4);
         while self.opencode.is_stopping() && Instant::now() < stop_by {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
@@ -794,8 +789,8 @@ impl Manager {
                 continue;
             };
             let cli = cli_of(&provider);
-            // Outside the switch below: `switch_cli` sets `active_cli` before the OpenCode group is gone.
-            if must_wait_for_opencode(cli, self.opencode.is_stopping()) {
+            // Every CLI waits while the OpenCode group is dying; `CliStopped` pumps again.
+            if self.opencode.is_stopping() {
                 break;
             }
             if self.active_cli != Some(cli) {
@@ -803,6 +798,10 @@ impl Manager {
                     break;
                 }
                 self.switch_cli(cli, &id);
+                // The switch itself may have started the stop.
+                if self.opencode.is_stopping() {
+                    break;
+                }
             }
             if self.running.len() >= self.slots(cli) {
                 break;
@@ -2083,16 +2082,6 @@ mod tests {
     #[test]
     fn a_stopped_opencode_cli_wakes_the_queue_without_naming_an_agent() {
         assert_eq!(other_event_agent(&ProviderEvent::CliStopped { cli: "opencode" }), None);
-    }
-
-    #[test]
-    fn pump_waits_while_opencode_is_stopping() {
-        for cli in ["claude", "codex"] {
-            assert!(must_wait_for_opencode(cli, true), "{cli} must not start while the OpenCode group is dying");
-            assert!(!must_wait_for_opencode(cli, false));
-        }
-        assert!(!must_wait_for_opencode("opencode", true), "OpenCode itself is not held back by its own stop");
-        assert!(!must_wait_for_opencode("opencode", false));
     }
 }
 

@@ -27,6 +27,8 @@ struct Proc {
     kill: Option<oneshot::Sender<()>>,
     generation: u64,
     pid: Option<u32>,
+    /// The child ended on its own; a later `kill` has nothing left to wait for.
+    exited: bool,
 }
 
 #[derive(Default)]

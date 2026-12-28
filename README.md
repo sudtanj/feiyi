@@ -38,7 +38,7 @@ history and pairing carry over without changes.
 Idle cost is the daemon plus one warm process of the active CLI (`claude`, `codex app-server` or `opencode serve`). Set `PASEO_CODEX_KEEP_WARM=0` / `PASEO_OPENCODE_KEEP_WARM=0` / `PASEO_CLAUDE_KEEP_WARM=0` to start them on demand and release them after `PASEO_CODEX_IDLE_SECS` / `PASEO_OPENCODE_IDLE_SECS` / `PASEO_CLAUDE_IDLE_SECS` instead. The memory of `opencode serve` has not been measured yet.
 
 <!-- bench:summary -->
-On a simulated GCP e2-micro (free tier) the daemon is listening 0.52 s after start and idles at 9.5 MiB RSS; a follow-up turn takes 0.81 s end to end, and 6 chats at once, 3 turns each finish in 16.44 s with the daemon peaking at 9.6 MiB RSS (0 errors; see [Benchmark](#benchmark)).
+On a simulated GCP e2-micro (free tier) the daemon is listening 0.58 s after start and idles at 12.6 MiB RSS; a follow-up turn takes 0.81 s end to end, and 6 chats at once, 3 turns each finish in 18.21 s with the daemon peaking at 12.6 MiB RSS (0 errors; see [Benchmark](#benchmark)).
 <!-- /bench:summary -->
 
 ## Relay and pairing
@@ -500,69 +500,69 @@ BENCH_SYSTEMS=gcp-e2-micro,vps-512m cargo test --release --test bench -- --ignor
 <!-- bench:report -->
 #### x86_64 runner
 
-Measured 2026-11-21 on x86_64 at commit `2deebc2`, binary 4.2 MiB. The fake `claude` holds 200 MiB and streams each turn in about 1 s (5 text deltas, a tool call, a final message).
+Measured 2026-12-28 on x86_64 at commit `7ec71ac`, binary 4.3 MiB. The fake `claude` holds 200 MiB and streams each turn in about 1 s (5 text deltas, a tool call, a final message).
 
 ### GCP e2-micro (free tier): 1 GB, 0.25 vCPU sustained
 
-`--memory 1g --cpus 0.25` (`gcp-e2-micro`). Listening 0.52 s after `docker run`; idle 3 s later: daemon 9.5 MiB RSS, container 4.2 MiB.
+`--memory 1g --cpus 0.25` (`gcp-e2-micro`). Listening 0.58 s after `docker run`; idle 3 s later: daemon 12.6 MiB RSS, container 7.2 MiB.
 
 | Scenario | Turns | Errors | Wall | p50 turn | p99 turn | Peak daemon RSS | Peak container memory | Peak `claude` processes |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| 1 chat, first turn (starts the CLI) | 1 | 0 | 1.13 s | 1.13 s | 1.13 s | 9.5 MiB | 231.3 MiB | 1 |
-| 1 chat, 9 more turns | 9 | 0 | 7.27 s | 0.81 s | 0.81 s | 9.5 MiB | 231.3 MiB | 1 |
-| 6 chats at once, 3 turns each | 18 | 0 | 16.44 s | 4.71 s | 7.09 s | 9.6 MiB | 457.7 MiB | 2 |
+| 1 chat, first turn (starts the CLI) | 1 | 0 | 1.19 s | 1.19 s | 1.19 s | 12.6 MiB | 234.3 MiB | 1 |
+| 1 chat, 9 more turns | 9 | 0 | 7.29 s | 0.81 s | 0.81 s | 12.6 MiB | 234.3 MiB | 1 |
+| 6 chats at once, 3 turns each | 18 | 0 | 18.21 s | 5.29 s | 7.21 s | 12.6 MiB | 460.9 MiB | 2 |
 
 Auto capacity: limit 1 (ceiling 2) from 1024 MB and 1 CPU(s) seen in the cgroup. OOM kills: 0.
 
 ### 512 MB VPS: 512 MB, 1 vCPU
 
-`--memory 512m --cpus 1` (`vps-512m`). Listening 0.08 s after `docker run`; idle 3 s later: daemon 9.3 MiB RSS, container 4.2 MiB.
+`--memory 512m --cpus 1` (`vps-512m`). Listening 0.08 s after `docker run`; idle 3 s later: daemon 12.5 MiB RSS, container 7.3 MiB.
 
 | Scenario | Turns | Errors | Wall | p50 turn | p99 turn | Peak daemon RSS | Peak container memory | Peak `claude` processes |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| 1 chat, first turn (starts the CLI) | 1 | 0 | 0.91 s | 0.91 s | 0.91 s | 9.4 MiB | 231.2 MiB | 1 |
-| 1 chat, 9 more turns | 9 | 0 | 7.28 s | 0.81 s | 0.81 s | 9.4 MiB | 231.2 MiB | 1 |
-| 6 chats at once, 3 turns each | 18 | 0 | 16.23 s | 5.41 s | 5.42 s | 9.4 MiB | 231.2 MiB | 1 |
+| 1 chat, first turn (starts the CLI) | 1 | 0 | 0.91 s | 0.91 s | 0.91 s | 12.5 MiB | 234.2 MiB | 1 |
+| 1 chat, 9 more turns | 9 | 0 | 7.28 s | 0.81 s | 0.81 s | 12.5 MiB | 234.2 MiB | 1 |
+| 6 chats at once, 3 turns each | 18 | 0 | 16.25 s | 5.41 s | 5.43 s | 12.5 MiB | 234.3 MiB | 1 |
 
 Auto capacity: limit 1 (ceiling 1) from 512 MB and 1 CPU(s) seen in the cgroup. OOM kills: 0.
 
 ### Small VPS: 4 GB, 2 vCPU
 
-`--memory 4g --cpus 2` (`vps-2c-4g`). Listening 0.08 s after `docker run`; idle 3 s later: daemon 9.3 MiB RSS, container 4.1 MiB.
+`--memory 4g --cpus 2` (`vps-2c-4g`). Listening 0.09 s after `docker run`; idle 3 s later: daemon 12.4 MiB RSS, container 7.2 MiB.
 
 | Scenario | Turns | Errors | Wall | p50 turn | p99 turn | Peak daemon RSS | Peak container memory | Peak `claude` processes |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| 1 chat, first turn (starts the CLI) | 1 | 0 | 0.91 s | 0.91 s | 0.91 s | 9.4 MiB | 231.3 MiB | 1 |
-| 1 chat, 9 more turns | 9 | 0 | 7.28 s | 0.81 s | 0.81 s | 9.4 MiB | 231.3 MiB | 1 |
-| 6 chats at once, 3 turns each | 18 | 0 | 4.90 s | 1.04 s | 2.00 s | 9.4 MiB | 910.1 MiB | 4 |
+| 1 chat, first turn (starts the CLI) | 1 | 0 | 0.91 s | 0.91 s | 0.91 s | 12.4 MiB | 234.2 MiB | 1 |
+| 1 chat, 9 more turns | 9 | 0 | 7.28 s | 0.81 s | 0.81 s | 12.4 MiB | 234.2 MiB | 1 |
+| 6 chats at once, 3 turns each | 18 | 0 | 4.93 s | 1.05 s | 2.04 s | 12.4 MiB | 913.0 MiB | 4 |
 
 Auto capacity: limit 4 (ceiling 4) from 4096 MB and 2 CPU(s) seen in the cgroup. OOM kills: 0.
 
 #### aarch64 runner
 
-Measured 2026-11-21 on aarch64 at commit `2deebc2`, binary 3.4 MiB. The fake `claude` holds 200 MiB and streams each turn in about 1 s (5 text deltas, a tool call, a final message).
+Measured 2026-12-28 on aarch64 at commit `7ec71ac`, binary 3.6 MiB. The fake `claude` holds 200 MiB and streams each turn in about 1 s (5 text deltas, a tool call, a final message).
 
 ### 1 GB single-board computer (Orange Pi Zero 3, Raspberry Pi 3): 1 GB, 4 cores
 
-`--memory 1g --cpus 4` (`sbc-1g`). Listening 0.17 s after `docker run`; idle 3 s later: daemon 7.9 MiB RSS, container 4.3 MiB.
+`--memory 1g --cpus 4` (`sbc-1g`). Listening 0.19 s after `docker run`; idle 3 s later: daemon 10.9 MiB RSS, container 7.2 MiB.
 
 | Scenario | Turns | Errors | Wall | p50 turn | p99 turn | Peak daemon RSS | Peak container memory | Peak `claude` processes |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| 1 chat, first turn (starts the CLI) | 1 | 0 | 0.92 s | 0.92 s | 0.92 s | 8.0 MiB | 231.1 MiB | 1 |
-| 1 chat, 9 more turns | 9 | 0 | 7.32 s | 0.81 s | 0.81 s | 8.0 MiB | 231.1 MiB | 1 |
-| 6 chats at once, 3 turns each | 18 | 0 | 8.06 s | 2.68 s | 2.70 s | 8.0 MiB | 457.3 MiB | 2 |
+| 1 chat, first turn (starts the CLI) | 1 | 0 | 0.88 s | 0.88 s | 0.88 s | 10.9 MiB | 234.0 MiB | 1 |
+| 1 chat, 9 more turns | 9 | 0 | 7.37 s | 0.81 s | 0.91 s | 10.9 MiB | 234.0 MiB | 1 |
+| 6 chats at once, 3 turns each | 18 | 0 | 7.93 s | 2.60 s | 2.74 s | 10.9 MiB | 460.3 MiB | 2 |
 
 Auto capacity: limit 2 (ceiling 2) from 1024 MB and 4 CPU(s) seen in the cgroup. OOM kills: 0.
 
 ### OCI Ampere A1 (free tier, scaled to the runner): 12 GB, 4 OCPU
 
-`--memory 12g --cpus 4` (`oci-a1`). Listening 0.09 s after `docker run`; idle 3 s later: daemon 7.9 MiB RSS, container 4.3 MiB.
+`--memory 12g --cpus 4` (`oci-a1`). Listening 0.07 s after `docker run`; idle 3 s later: daemon 10.9 MiB RSS, container 7.3 MiB.
 
 | Scenario | Turns | Errors | Wall | p50 turn | p99 turn | Peak daemon RSS | Peak container memory | Peak `claude` processes |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| 1 chat, first turn (starts the CLI) | 1 | 0 | 0.90 s | 0.90 s | 0.90 s | 8.0 MiB | 231.3 MiB | 1 |
-| 1 chat, 9 more turns | 9 | 0 | 7.32 s | 0.81 s | 0.81 s | 8.0 MiB | 231.3 MiB | 1 |
-| 6 chats at once, 3 turns each | 18 | 0 | 2.60 s | 0.82 s | 0.97 s | 8.0 MiB | 1588.1 MiB | 7 |
+| 1 chat, first turn (starts the CLI) | 1 | 0 | 0.87 s | 0.87 s | 0.87 s | 10.9 MiB | 234.2 MiB | 1 |
+| 1 chat, 9 more turns | 9 | 0 | 7.28 s | 0.81 s | 0.81 s | 10.9 MiB | 234.2 MiB | 1 |
+| 6 chats at once, 3 turns each | 18 | 0 | 2.53 s | 0.81 s | 0.91 s | 10.9 MiB | 1591.0 MiB | 7 |
 
 Auto capacity: limit 8 (ceiling 8) from 12288 MB and 4 CPU(s) seen in the cgroup. OOM kills: 0.
 <!-- /bench:report -->

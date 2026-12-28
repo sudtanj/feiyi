@@ -23,7 +23,9 @@ const SECRET_VARS: &[&str] = &["PASEO_ZILONG_API_KEY", "PASEO_LITE_MCP_TOKEN", "
 /// Variable name prefixes holding secrets (the app's MCP server tokens).
 const SECRET_PREFIXES: &[&str] = &["PASEO_MCP_TOKEN_"];
 /// Paths that are secret wherever the home directory is.
-const SECRET_PATHS: &[&str] = &["/.claude/.credentials.json", "/.codex/auth.json", "/.ssh", "/.local/share/opencode/auth.json", "/opencode/auth.json", "/.gemini/antigravity-cli"];
+const SECRET_PATHS: &[&str] = &["/.claude/.credentials.json", "/.codex/auth.json", "/.ssh", "/.local/share/opencode/auth.json", "/opencode/auth.json"];
+/// Antigravity's token directory, itself or below it: `antigravity-cli-docs` is another name.
+const ANTIGRAVITY_DIR: &str = "/.gemini/antigravity-cli";
 /// What an agent may still read inside the state dir.
 const STATE_DIR_ALLOWED: &[&str] = &["/roles/", "/uploads/"];
 /// Tool input fields that hold a path, pattern or command.
@@ -77,7 +79,7 @@ fn denied(event: &Value, home: &str, state: &str) -> Option<&'static str> {
 }
 
 pub(crate) fn names_secret_path(text: &str, state: &str) -> bool {
-    if SECRET_PATHS.iter().any(|p| text.contains(p)) || (text.contains("/proc/") && text.contains("/environ")) {
+    if SECRET_PATHS.iter().any(|p| text.contains(p)) || names_antigravity_dir(text) || (text.contains("/proc/") && text.contains("/environ")) {
         return true;
     }
     let state = state.trim_end_matches('/');
@@ -85,6 +87,10 @@ pub(crate) fn names_secret_path(text: &str, state: &str) -> bool {
         let rest = &text[i + state.len()..];
         !STATE_DIR_ALLOWED.iter().any(|ok| rest.starts_with(ok))
     })
+}
+
+fn names_antigravity_dir(text: &str) -> bool {
+    text.match_indices(ANTIGRAVITY_DIR).any(|(at, _)| text[at + ANTIGRAVITY_DIR.len()..].chars().next().map_or(true, |c| !(c.is_alphanumeric() || matches!(c, '-' | '_' | '.'))))
 }
 
 /// Every absolute spelling of one path token: lexically normalised (`~`, `$HOME`, `.`, `..`

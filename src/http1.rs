@@ -5,7 +5,7 @@
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-const HEAD_CAP: usize = 64 * 1024;
+pub const HEAD_CAP: usize = 64 * 1024;
 
 /// What to do with a response that ends early or runs past the body cap.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -124,10 +124,11 @@ pub fn dechunk(mut rest: &[u8], max_body: u64, t: Truncation) -> Result<Vec<u8>,
     }
 }
 
-/// `host` is written as is (`name` or `ip:port`). Every value must be free of CR, LF and NUL.
+/// `host` is written as is (`name` or `ip:port`). Every value must be free of CR, LF and NUL, and
+/// the path of spaces and control characters, so nothing can split the request line.
 pub fn build_request(method: &str, path: &str, host: &str, headers: &[(&str, &str)], body: Option<&[u8]>) -> Result<Vec<u8>, String> {
     let clean = |s: &str| !s.bytes().any(|b| matches!(b, b'\r' | b'\n' | 0));
-    let plain = [method, path, host].iter().all(|s| clean(s)) && headers.iter().all(|(k, v)| clean(k) && clean(v));
+    let plain = [method, path, host].iter().all(|s| clean(s)) && !path.bytes().any(|b| b <= b' ' || b == 0x7f) && headers.iter().all(|(k, v)| clean(k) && clean(v));
     if !plain {
         return Err("CR, LF or NUL in the request".into());
     }

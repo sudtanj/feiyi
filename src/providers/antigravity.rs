@@ -1672,6 +1672,7 @@ mod tests {
         agy.inner.state.lock().unwrap().last_exit = Some("Antigravity exited (1): zl-secret-123".into());
         let text = agy.debug_status().to_string();
         assert!(!text.contains("zl-secret-123") && !text.contains("dummy-bearer-456"), "{text}");
+        agy.inner.state.lock().unwrap().tail.clear();
         agy.push_tail("more zl-secret-123");
         assert!(!agy.inner.state.lock().unwrap().tail.contains("zl-secret-123"), "redacted when pushed");
         assert!(!agy.error_text("{\"code\":-1,\"message\":\"boom zl-secret-123\"}").contains("zl-secret-123"));

@@ -6463,7 +6463,7 @@ FAKE_AGY_ARGS="$*" FAKE_AGY_SCENARIO='@SCENARIO@' FAKE_AGY_LOG="$D/agy-requests"
     async fn kill_the_child(dir: &Path) {
         let pid = pid_in(dir, "antigravity-pid").expect("a fake agy ran");
         signal(pid, libc::SIGKILL);
-        wait_until("fake agy gone", || !alive(pid)).await;
+        wait_until("fake agy reaped by the daemon", || !Path::new(&format!("/proc/{pid}")).exists()).await;
     }
 
     fn permission_requests(frames: &[Value], agent: &str) -> Vec<Value> {
@@ -7415,7 +7415,8 @@ FAKE_AGY_ARGS="$*" FAKE_AGY_SCENARIO='@SCENARIO@' FAKE_AGY_LOG="$D/agy-requests"
         wait_until("session saved", || agent_record(&d.dir, &agent)["sessionId"] == "agy-1").await;
         kill_the_child(&d.dir).await;
         say(&mut ws, &agent, "resume").await;
-        assert_eq!(end_of_turn(&mut ws, &agent).await["type"], "turn_completed");
+        let end = end_of_turn(&mut ws, &agent).await;
+        assert_eq!(end["type"], "turn_completed", "{end}");
         assert_eq!(calls(&d.dir, "session/load").len(), 1);
         assert_eq!(calls(&d.dir, "session/new").len(), 2);
         wait_until("new id stored", || agent_record(&d.dir, &agent)["sessionId"] == "agy-2").await;

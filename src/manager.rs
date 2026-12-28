@@ -41,30 +41,160 @@ fn context_reached(used: u64, max: Option<u64>, pct: u64, cap: u64) -> bool {
     (cap > 0 && used >= cap) || max.is_some_and(|max| used * 100 >= max * pct)
 }
 
+/// Every CLI the manager can run, in table order, with its display name.
+static CLIS: [(&str, &str); 3] = [("claude", "Claude Code"), ("codex", "Codex"), ("opencode", "OpenCode")];
+
 /// The CLI that serves a provider.
 pub(crate) fn cli_of(provider: &str) -> &'static str {
-    match provider {
-        "codex" => "codex",
-        "opencode" => "opencode",
-        _ => "claude",
-    }
+    CLIS.iter().find(|(name, _)| *name == provider).map_or("claude", |(name, _)| *name)
 }
 
 fn cli_label(cli: &str) -> &'static str {
-    match cli {
-        "codex" => "Codex",
-        "opencode" => "OpenCode",
-        _ => "Claude Code",
-    }
+    CLIS.iter().find(|(name, _)| *name == cli).map_or("Claude Code", |(_, label)| *label)
 }
 
-/// Whether side work for `cli` (model listing) may start its process. Codex may also start with
-/// no active CLI; OpenCode only while it is the active one, so two cold starts cannot race.
-fn may_start(active: Option<&str>, cli: &str) -> bool {
-    match cli {
-        "opencode" => active == Some("opencode"),
-        _ => !matches!(active, Some("claude") | Some("opencode")),
+/// What the manager needs from a CLI adapter other than the Claude pool.
+pub(crate) trait CliHandle: Send + Sync {
+    fn set_allowed(&self, allowed: bool);
+    fn shutdown(&self);
+    fn reap(&self);
+    fn is_running(&self) -> bool;
+    fn is_stopping(&self) -> bool;
+    fn abandon(&self, agent_id: &str);
+    fn rss_mb(&self) -> u64;
+}
+
+impl CliHandle for Codex {
+    fn set_allowed(&self, allowed: bool) { Codex::set_allowed(self, allowed) }
+    fn shutdown(&self) { Codex::shutdown(self) }
+    fn reap(&self) { Codex::reap(self) }
+    fn is_running(&self) -> bool { Codex::is_running(self) }
+    fn is_stopping(&self) -> bool { false }
+    fn abandon(&self, agent_id: &str) { Codex::abandon(self, agent_id) }
+    fn rss_mb(&self) -> u64 { 0 }
+}
+
+impl CliHandle for OpenCode {
+    fn set_allowed(&self, allowed: bool) { OpenCode::set_allowed(self, allowed) }
+    fn shutdown(&self) { OpenCode::shutdown(self) }
+    fn reap(&self) { OpenCode::reap(self) }
+    fn is_running(&self) -> bool { OpenCode::is_running(self) }
+    fn is_stopping(&self) -> bool { OpenCode::is_stopping(self) }
+    fn abandon(&self, agent_id: &str) { OpenCode::abandon(self, agent_id) }
+    fn rss_mb(&self) -> u64 { OpenCode::rss_mb(self) }
+}
+
+type Warm = std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send>>;
+
+/// One row of the CLI table. Claude has no handle: its pool keeps its own methods.
+pub(crate) struct Cli {
+    name: &'static str,
+    /// No compact command, no lead prompt, no usage-limit wait.
+    plain: bool,
+    handle: Option<Arc<dyn CliHandle>>,
+    /// Whether side work (model listing) may start this CLI's process while `active` is the active CLI.
+    list_may_start: fn(Option<&str>) -> bool,
+    max_active: fn(&Config) -> crate::capacity::Mode,
+    keep_warm: fn(&Config) -> bool,
+    bin: fn(&Config) -> &str,
+    start: Arc<dyn Fn(AgentSpec, String) + Send + Sync>,
+    interrupt: Arc<dyn Fn(String) + Send + Sync>,
+    warm: Arc<dyn Fn() -> Warm + Send + Sync>,
+    models: Arc<dyn Fn() -> Option<Value> + Send + Sync>,
+    warm_at: Option<Instant>,
+}
+
+impl Cli {
+    /// The row for `name` with inert actions; the adapter's rows override them.
+    fn new(name: &'static str, handle: Option<Arc<dyn CliHandle>>) -> Cli {
+        let row = Cli {
+            name,
+            plain: false,
+            handle,
+            list_may_start: |active| !matches!(active, Some("claude" | "opencode")),
+            max_active: |c| c.claude_max_live,
+            keep_warm: |c| c.claude_keep_warm,
+            bin: |c| c.claude_bin.as_str(),
+            start: Arc::new(|_: AgentSpec, _: String| {}),
+            interrupt: Arc::new(|_: String| {}),
+            warm: Arc::new(|| -> Warm { Box::pin(async { Ok(()) }) }),
+            models: Arc::new(|| Some(crate::providers::claude_models())),
+            warm_at: None,
+        };
+        match name {
+            "codex" => Cli { max_active: |c| c.codex_max_active, keep_warm: |c| c.codex_keep_warm, bin: |c| c.codex_bin.as_str(), ..row },
+            // Listing starts only while OpenCode is active, so two cold starts cannot race.
+            "opencode" => Cli { plain: true, list_may_start: |active| active == Some("opencode"), max_active: |c| c.opencode_max_active, keep_warm: |c| c.opencode_keep_warm, bin: |c| c.opencode_bin.as_str(), ..row },
+            _ => row,
+        }
     }
+
+}
+
+fn row<'a>(rows: &'a [Cli], name: &str) -> &'a Cli {
+    rows.iter().find(|c| c.name == name).unwrap_or(&rows[0])
+}
+
+fn row_mut<'a>(rows: &'a mut [Cli], name: &str) -> &'a mut Cli {
+    let at = rows.iter().position(|c| c.name == name).unwrap_or(0);
+    &mut rows[at]
+}
+
+/// True while a CLI other than `next_cli` is still stopping its processes.
+fn must_wait_for_stopping(next_cli: &str, rows: &[Cli]) -> bool {
+    rows.iter().any(|c| c.name != next_cli && c.handle.as_ref().is_some_and(|h| h.is_stopping()))
+}
+
+/// The table for the rows the daemon runs; `codex` and `opencode` are the typed adapters.
+fn build_clis(codex: &Codex, opencode: &OpenCode, events: &mpsc::UnboundedSender<ProviderEvent>) -> Vec<Cli> {
+    let (c, e) = (codex.clone(), events.clone());
+    let (c2, c3, c4) = (codex.clone(), codex.clone(), codex.clone());
+    let codex_row = Cli {
+        start: Arc::new(move |spec: AgentSpec, text: String| {
+            let (codex, events, id) = (c.clone(), e.clone(), spec.id.clone());
+            tokio::spawn(async move {
+                // `/compact` (typed, or queued by auto-compaction) maps to Codex's
+                // native thread compaction; Claude handles the command itself.
+                let result = if text.trim() == COMPACT_COMMAND { codex.compact(spec).await } else { codex.run_turn(spec, text).await };
+                if let Err(error) = result {
+                    let _ = events.send(ProviderEvent::TurnFailed { agent_id: id, error });
+                }
+            });
+        }),
+        interrupt: Arc::new(move |id: String| {
+            let codex = c2.clone();
+            tokio::spawn(async move { codex.interrupt(&id).await });
+        }),
+        warm: Arc::new(move || -> Warm {
+            let codex = c3.clone();
+            Box::pin(async move { codex.warm_up().await })
+        }),
+        models: Arc::new(move || c4.cached_models()),
+        ..Cli::new("codex", Some(Arc::new(codex.clone())))
+    };
+    let (o, e) = (opencode.clone(), events.clone());
+    let (o2, o3, o4) = (opencode.clone(), opencode.clone(), opencode.clone());
+    let opencode_row = Cli {
+        start: Arc::new(move |spec: AgentSpec, text: String| {
+            let (opencode, events, id) = (o.clone(), e.clone(), spec.id.clone());
+            tokio::spawn(async move {
+                if let Err(error) = opencode.run_turn(spec, text).await {
+                    let _ = events.send(ProviderEvent::TurnFailed { agent_id: id, error });
+                }
+            });
+        }),
+        interrupt: Arc::new(move |id: String| {
+            let opencode = o2.clone();
+            tokio::spawn(async move { opencode.interrupt(&id).await });
+        }),
+        warm: Arc::new(move || -> Warm {
+            let opencode = o3.clone();
+            Box::pin(async move { opencode.warm_up().await })
+        }),
+        models: Arc::new(move || o4.cached_models()),
+        ..Cli::new("opencode", Some(Arc::new(opencode.clone())))
+    };
+    vec![Cli::new("claude", None), codex_row, opencode_row]
 }
 
 /// The mode on `provider` closest to `mode` from the other provider.
@@ -195,6 +325,8 @@ pub struct Manager {
     pub claude: ClaudePool,
     pub codex: Codex,
     pub opencode: OpenCode,
+    /// One row per CLI, Claude first; see `Cli`.
+    clis: Vec<Cli>,
     /// The one CLI allowed to have a process ("claude" / "codex" / "opencode"). Switching
     /// stops the other CLI first, so the two never run side by side.
     pub active_cli: Option<&'static str>,
@@ -206,11 +338,8 @@ pub struct Manager {
     /// How many turns may run at once when a cap is `auto`, and the watch on
     /// the container's limits that frees memory before it runs out.
     pub capacity: crate::capacity::Capacity,
-    claude_warm_at: Option<Instant>,
     /// When idle processes were last released for memory: no warm-up right after.
     released_at: Option<Instant>,
-    codex_warm_at: Option<Instant>,
-    opencode_warm_at: Option<Instant>,
     pub bcast: broadcast::Sender<Arc<str>>,
     pub events_tx: mpsc::UnboundedSender<ProviderEvent>,
     pub agents_dirty: bool,
@@ -298,7 +427,8 @@ impl Manager {
         if let crate::capacity::Mode::Fixed(n) = cfg.claude_max_live {
             claude.set_max_live(n);
         }
-        let mut manager = Manager { cfg, server_id, store, agents, claude, codex, opencode, active_cli: None, running: HashSet::new(), cli_queue: VecDeque::new(), capacity, claude_warm_at: None, released_at: None, codex_warm_at: None, opencode_warm_at: None, bcast, events_tx, agents_dirty: false, pairing_url, projects, workspaces, cmds_tx, checkout: crate::checkout::Watcher::start(), started_at: now_iso(), waiters: Vec::new(), push_tokens, clients: Vec::new(), daemon_config, usage, schedules, sync: crate::directory_sync::DirectorySync::new(), chunks: HashMap::new(), chunk_deadline: None, last_trim: Instant::now() };
+        let clis = build_clis(&codex, &opencode, &events_tx);
+        let mut manager = Manager { cfg, server_id, store, agents, claude, codex, opencode, clis, active_cli: None, running: HashSet::new(), cli_queue: VecDeque::new(), capacity, released_at: None, bcast, events_tx, agents_dirty: false, pairing_url, projects, workspaces, cmds_tx, checkout: crate::checkout::Watcher::start(), started_at: now_iso(), waiters: Vec::new(), push_tokens, clients: Vec::new(), daemon_config, usage, schedules, sync: crate::directory_sync::DirectorySync::new(), chunks: HashMap::new(), chunk_deadline: None, last_trim: Instant::now() };
         manager.migrate_agent_workspaces();
         (manager, events_rx)
     }
@@ -377,11 +507,12 @@ impl Manager {
             }
         }
         self.flush_all();
-        self.codex.shutdown();
-        self.opencode.shutdown();
+        for handle in self.clis.iter().filter_map(|c| c.handle.as_ref()) {
+            handle.shutdown();
+        }
         // The group kill escalates to SIGKILL after 3 s; leave only once it is done.
         let stop_by = Instant::now() + Duration::from_secs(4);
-        while self.opencode.is_stopping() && Instant::now() < stop_by {
+        while self.clis.iter().any(|c| c.handle.as_ref().is_some_and(|h| h.is_stopping())) && Instant::now() < stop_by {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     }
@@ -389,8 +520,9 @@ impl Manager {
     fn housekeeping(&mut self) {
         let ready = self.claude.reap();
         self.send_ready(ready);
-        self.codex.reap();
-        self.opencode.reap();
+        for handle in self.clis.iter().filter_map(|c| c.handle.as_ref()) {
+            handle.reap();
+        }
         self.notify_lost_background_finishes();
         self.update_capacity();
         #[cfg(unix)]
@@ -436,39 +568,17 @@ impl Manager {
                 self.hand_machine_to(cli);
             }
         }
-        if self.active_cli.is_none() && self.codex.is_running() {
+        if self.active_cli.is_none() {
             // Started for model listing before any agent ran: it is the warm
             // CLI now, so a later Claude turn switches (and stops it) properly.
-            self.active_cli = Some("codex");
-        } else if self.active_cli.is_none() && self.opencode.is_running() {
-            self.active_cli = Some("opencode");
+            self.active_cli = self.clis.iter().find(|c| c.handle.as_ref().is_some_and(|h| h.is_running())).map(|c| c.name);
         }
         let due = |t: Option<Instant>| t.map(|t| t.elapsed() >= WARM_RETRY).unwrap_or(true);
-        match self.active_cli {
-            Some("opencode") => {
-                if self.cfg.opencode_keep_warm && !self.strained() && !self.opencode.is_running() && due(self.opencode_warm_at) && binary_available(&self.cfg.opencode_bin) {
-                    self.opencode_warm_at = Some(Instant::now());
-                    let opencode = self.opencode.clone();
-                    tokio::spawn(async move {
-                        if let Err(e) = opencode.warm_up().await {
-                            crate::warn!("opencode warm-up failed: {e}");
-                        }
-                    });
-                }
-            }
-            Some("codex") => {
-                if self.cfg.codex_keep_warm && !self.strained() && !self.codex.is_running() && !self.opencode.is_running() && due(self.codex_warm_at) && binary_available(&self.cfg.codex_bin) {
-                    self.codex_warm_at = Some(Instant::now());
-                    let codex = self.codex.clone();
-                    tokio::spawn(async move {
-                        if let Err(e) = codex.warm_up().await {
-                            crate::warn!("codex warm-up failed: {e}");
-                        }
-                    });
-                }
-            }
-            Some("claude") => {
-                if self.cfg.claude_keep_warm && self.capacity.warm_room() && self.released_at.map(|t| t.elapsed() >= RELEASE_QUIET).unwrap_or(true) && self.claude.live_count() == 0 && !self.codex.is_running() && !self.opencode.is_running() && self.running.is_empty() && self.cli_queue.is_empty() && due(self.claude_warm_at) && binary_available(&self.cfg.claude_bin) {
+        let Some(active) = self.active_cli else { return };
+        let others_running = |rows: &[Cli]| rows.iter().any(|c| c.name != active && c.handle.as_ref().is_some_and(|h| h.is_running()));
+        match active {
+            "claude" => {
+                if self.cfg.claude_keep_warm && self.capacity.warm_room() && self.released_at.map(|t| t.elapsed() >= RELEASE_QUIET).unwrap_or(true) && self.claude.live_count() == 0 && !others_running(&self.clis) && self.running.is_empty() && self.cli_queue.is_empty() && due(row(&self.clis, "claude").warm_at) && binary_available(&self.cfg.claude_bin) {
                     // The process is tied to one session and cwd, so warm the Claude
                     // agent most likely to get the next prompt: the last one used.
                     let candidate = self
@@ -479,14 +589,26 @@ impl Manager {
                         .max_by(|a, b| a.rec.last_user_message_at.as_ref().unwrap_or(&a.rec.updated_at).cmp(b.rec.last_user_message_at.as_ref().unwrap_or(&b.rec.updated_at)))
                         .map(|a| a.rec.id.clone());
                     if let Some(spec) = candidate.and_then(|id| self.spec(&id)) {
-                        self.claude_warm_at = Some(Instant::now());
+                        row_mut(&mut self.clis, "claude").warm_at = Some(Instant::now());
                         if let Err(e) = self.claude.prewarm(&spec) {
                             crate::warn!("claude prewarm failed: {e}");
                         }
                     }
                 }
             }
-            _ => {}
+            name => {
+                let c = row(&self.clis, name);
+                let Some(handle) = c.handle.as_ref() else { return };
+                if (c.keep_warm)(&self.cfg) && !self.strained() && !handle.is_running() && !others_running(&self.clis) && due(c.warm_at) && binary_available((c.bin)(&self.cfg)) {
+                    let warm = (c.warm)();
+                    row_mut(&mut self.clis, name).warm_at = Some(Instant::now());
+                    tokio::spawn(async move {
+                        if let Err(e) = warm.await {
+                            crate::warn!("{name} warm-up failed: {e}");
+                        }
+                    });
+                }
+            }
         }
     }
 
@@ -681,7 +803,7 @@ impl Manager {
             // agent's own, the company lead's, then the Token Saver's Caveman /
             // Ponytail prompts.
             system_prompt: {
-                let lead = roles.as_ref().filter(|_| a.rec.provider != "opencode").map(crate::company::lead_prompt);
+                let lead = roles.as_ref().filter(|_| !row(&self.clis, cli_of(&a.rec.provider)).plain).map(crate::company::lead_prompt);
                 let parts: Vec<String> = [self.cfg.default_system_prompt.clone(), self.daemon_config.append_system_prompt(), a.rec.system_prompt.clone(), lead, crate::token_saver::system_prompt(&self.cfg)]
                     .into_iter()
                     .flatten()
@@ -789,8 +911,8 @@ impl Manager {
                 continue;
             };
             let cli = cli_of(&provider);
-            // Every CLI waits while the OpenCode group is dying; `CliStopped` pumps again.
-            if self.opencode.is_stopping() {
+            // Every CLI waits while a group is dying; `CliStopped` pumps again.
+            if self.waits_for_stop(cli) {
                 break;
             }
             if self.active_cli != Some(cli) {
@@ -799,7 +921,7 @@ impl Manager {
                 }
                 self.switch_cli(cli, &id);
                 // The switch itself may have started the stop.
-                if self.opencode.is_stopping() {
+                if self.waits_for_stop(cli) {
                     break;
                 }
             }
@@ -809,30 +931,30 @@ impl Manager {
             let Some((id, text)) = self.cli_queue.pop_front() else { break };
             let Some(spec) = self.spec(&id) else { continue };
             self.running.insert(id.clone());
-            match cli {
-                "codex" => self.run_codex(spec, text),
-                "opencode" => self.run_opencode(spec, text),
-                _ => match self.claude.send(spec, text) {
-                    SendOutcome::Failed(error) => self.finish_turn(&id, Err(error)),
-                    SendOutcome::Queued => {
-                        let note = json!({ "type": "notification", "level": "info", "message": "Queued: waiting for another chat's Claude Code to finish (a turn, or background sub-agents while the machine is under load)" });
-                        self.append_item(&id, note);
-                    }
-                    SendOutcome::Started => {}
-                },
+            if row(&self.clis, cli).handle.is_some() {
+                (row(&self.clis, cli).start)(spec, text);
+                continue;
+            }
+            match self.claude.send(spec, text) {
+                SendOutcome::Failed(error) => self.finish_turn(&id, Err(error)),
+                SendOutcome::Queued => {
+                    let note = json!({ "type": "notification", "level": "info", "message": "Queued: waiting for another chat's Claude Code to finish (a turn, or background sub-agents while the machine is under load)" });
+                    self.append_item(&id, note);
+                }
+                SendOutcome::Started => {}
             }
         }
+    }
+
+    /// Whether a turn for `cli` must wait for a dying group: another CLI's, or its own (a start would be refused).
+    fn waits_for_stop(&self, cli: &str) -> bool {
+        must_wait_for_stopping(cli, &self.clis) || row(&self.clis, cli).handle.as_ref().is_some_and(|h| h.is_stopping())
     }
 
     /// How many turns `cli` may run at once: its fixed cap, or what the
     /// machine allows right now.
     pub fn slots(&self, cli: &str) -> usize {
-        let mode = match cli {
-            "codex" => self.cfg.codex_max_active,
-            "opencode" => self.cfg.opencode_max_active,
-            _ => self.cfg.claude_max_live,
-        };
-        match mode {
+        match (row(&self.clis, cli).max_active)(&self.cfg) {
             crate::capacity::Mode::Fixed(n) => n,
             crate::capacity::Mode::Auto => self.capacity.limit(),
         }
@@ -847,8 +969,8 @@ impl Manager {
         let queued = self.cli_queue.len() + self.claude.waiting_count();
         let running = self.running.len();
         let (idle_mb, mut peak_mb) = (self.claude.idle_mb(), self.claude.peak_rss_mb());
-        if self.active_cli == Some("opencode") {
-            peak_mb = peak_mb.max(self.opencode.rss_mb());
+        if let Some(handle) = self.active_cli.and_then(|name| row(&self.clis, name).handle.as_ref()) {
+            peak_mb = peak_mb.max(handle.rss_mb());
         }
         let change = self.capacity.update(running, queued, idle_mb, peak_mb);
         if change == crate::capacity::Change::Critical {
@@ -918,27 +1040,29 @@ impl Manager {
     /// Whether side work (model listing) may start the Codex app-server:
     /// never while Claude Code is the active CLI.
     pub fn codex_may_start(&self) -> bool {
-        may_start(self.active_cli, "codex")
+        (row(&self.clis, "codex").list_may_start)(self.active_cli)
     }
 
     /// Whether model listing may start `opencode serve`: only while OpenCode is the active CLI.
     pub fn opencode_may_start(&self) -> bool {
-        may_start(self.active_cli, "opencode")
+        (row(&self.clis, "opencode").list_may_start)(self.active_cli)
     }
 
-    /// Let only `cli` start a process and stop the other two. Each is blocked first so an
-    /// in-flight warm-up can't restart it. Always runs, even with no active CLI recorded yet.
+    /// Let only `cli` start a process and stop the others. The target is allowed first and each
+    /// other row is blocked before it stops, so an in-flight warm-up can't restart it. Always
+    /// runs, even with no active CLI recorded yet.
     fn hand_machine_to(&mut self, cli: &'static str) {
+        if let Some(handle) = &row(&self.clis, cli).handle {
+            handle.set_allowed(true);
+        }
         if cli != "claude" {
             self.claude.shutdown();
         }
-        self.codex.set_allowed(cli == "codex");
-        if cli != "codex" {
-            self.codex.shutdown();
-        }
-        self.opencode.set_allowed(cli == "opencode");
-        if cli != "opencode" {
-            self.opencode.shutdown();
+        for other in self.clis.iter().filter(|c| c.name != cli) {
+            if let Some(handle) = &other.handle {
+                handle.set_allowed(false);
+                handle.shutdown();
+            }
         }
     }
 
@@ -951,34 +1075,9 @@ impl Manager {
             self.append_item(for_agent, note);
         }
         self.active_cli = Some(cli);
-        self.claude_warm_at = None;
-        self.codex_warm_at = None;
-        self.opencode_warm_at = None;
-    }
-
-    fn run_opencode(&mut self, spec: AgentSpec, text: String) {
-        let opencode = self.opencode.clone();
-        let events = self.events_tx.clone();
-        let id = spec.id.clone();
-        tokio::spawn(async move {
-            if let Err(error) = opencode.run_turn(spec, text).await {
-                let _ = events.send(ProviderEvent::TurnFailed { agent_id: id, error });
-            }
-        });
-    }
-
-    fn run_codex(&mut self, spec: AgentSpec, text: String) {
-        let codex = self.codex.clone();
-        let events = self.events_tx.clone();
-        let id = spec.id.clone();
-        tokio::spawn(async move {
-            // `/compact` (typed, or queued by auto-compaction) maps to Codex's
-            // native thread compaction; Claude handles the command itself.
-            let result = if text.trim() == COMPACT_COMMAND { codex.compact(spec).await } else { codex.run_turn(spec, text).await };
-            if let Err(error) = result {
-                let _ = events.send(ProviderEvent::TurnFailed { agent_id: id, error });
-            }
-        });
+        for c in &mut self.clis {
+            c.warm_at = None;
+        }
     }
 
     /// True when the agent's last turn left its context at or past
@@ -1003,8 +1102,8 @@ impl Manager {
     /// Run `/compact` as its own turn, ahead of the agent's queued prompts,
     /// so the next prompt is sent with a summarised (smaller) context.
     fn start_compaction(&mut self, agent_id: &str) {
-        // OpenCode has no compact command to send.
-        if self.agents.get(agent_id).is_some_and(|a| a.rec.provider == "opencode") {
+        // A plain CLI has no compact command to send.
+        if self.agents.get(agent_id).is_some_and(|a| row(&self.clis, cli_of(&a.rec.provider)).plain) {
             return;
         }
         let (provider, used) = {
@@ -1064,7 +1163,7 @@ impl Manager {
         };
         if !compacting {
             let hit = self.agents.get_mut(agent_id).and_then(|a| a.limit_hit.take());
-            if self.cfg.resume_after_limit && self.agents.get(agent_id).is_some_and(|a| a.rec.provider != "opencode") {
+            if self.cfg.resume_after_limit && self.agents.get(agent_id).is_some_and(|a| !row(&self.clis, cli_of(&a.rec.provider)).plain) {
                 let waiting = match &outcome {
                     Err(e) if hit.is_some() || crate::providers::is_usage_limit(e) => {
                         let resets_at = hit.flatten().or_else(|| crate::providers::reset_in_text(e));
@@ -1463,10 +1562,9 @@ impl Manager {
         // A clean slate: a fresh CLI process resumes the session; Codex's turn is interrupted.
         self.running.remove(agent_id);
         self.cli_queue.retain(|(id, _)| id != agent_id);
-        match provider.as_str() {
-            "codex" => self.codex.abandon(agent_id),
-            "opencode" => self.opencode.abandon(agent_id),
-            _ => self.claude.stop(agent_id),
+        match &row(&self.clis, cli_of(&provider)).handle {
+            Some(handle) => handle.abandon(agent_id),
+            None => self.claude.stop(agent_id),
         }
         self.append_item(agent_id, note);
         self.publish_agent(agent_id);
@@ -1534,14 +1632,8 @@ impl Manager {
             self.finish_turn(agent_id, Ok(Some("canceled before start".into())));
             return;
         }
-        if cli == "codex" {
-            let codex = self.codex.clone();
-            let id = agent_id.to_string();
-            tokio::spawn(async move { codex.interrupt(&id).await });
-        } else if cli == "opencode" {
-            let opencode = self.opencode.clone();
-            let id = agent_id.to_string();
-            tokio::spawn(async move { opencode.interrupt(&id).await });
+        if row(&self.clis, cli).handle.is_some() {
+            (row(&self.clis, cli).interrupt)(agent_id.to_string());
         } else if let Some(ready) = self.claude.stop_sub_agents(agent_id) {
             // An interrupt would end the turn but leave background sub-agents running.
             self.send_ready(ready);
@@ -1763,11 +1855,7 @@ impl Manager {
     /// thread, drop the session, and mark the next turn to carry the earlier
     /// conversation. Mode and thinking carry over to their nearest equivalents.
     pub fn switch_provider(&mut self, agent_id: &str, provider: &str, model: Option<String>) -> Result<(), &'static str> {
-        let models = match provider {
-            "codex" => self.codex.cached_models(),
-            "opencode" => self.opencode.cached_models(),
-            _ => Some(crate::providers::claude_models()),
-        };
+        let models = (row(&self.clis, cli_of(provider)).models)();
         if self.claude.holding(agent_id) {
             return Err("background work is still running: wait for it to finish before switching provider");
         }
@@ -1792,8 +1880,9 @@ impl Manager {
         let listed = models.as_ref().and_then(|ms| ms.as_array()?.iter().find(|m| rec.model.as_deref().map_or(m["isDefault"] == true, |id| m["id"] == id)).map(|m| m["thinkingOptions"].clone()));
         rec.thinking_option_id = mapped.filter(|t| listed.as_ref().map_or(true, |opts| opts.as_array().is_some_and(|o| o.iter().any(|x| x["id"] == t.as_str()))));
         self.claude.stop(agent_id);
-        self.codex.abandon(agent_id);
-        self.opencode.abandon(agent_id);
+        for handle in self.clis.iter().filter_map(|c| c.handle.as_ref()) {
+            handle.abandon(agent_id);
+        }
         self.append_item(agent_id, json!({ "type": "notification", "level": "info", "message": format!("Switched to {}", cli_label(cli_of(provider))) }));
         self.save_agents_now();
         Ok(())
@@ -1815,8 +1904,9 @@ impl Manager {
         self.cli_queue.retain(|(id, _)| id != agent_id);
         // Interrupt the turn in the shared app-server too, so the freed slot
         // doesn't overlap with an orphaned turn.
-        self.codex.abandon(agent_id);
-        self.opencode.abandon(agent_id);
+        for handle in self.clis.iter().filter_map(|c| c.handle.as_ref()) {
+            handle.abandon(agent_id);
+        }
         if self.running.remove(agent_id) {
             self.pump();
         }
@@ -2059,11 +2149,12 @@ mod tests {
 
     #[test]
     fn may_start_table() {
+        let rows = cli_rows_for_tests();
         for (active, cli, want) in [
             (None, "codex", true), (Some("codex"), "codex", true), (Some("claude"), "codex", false), (Some("opencode"), "codex", false),
             (None, "opencode", false), (Some("opencode"), "opencode", true), (Some("claude"), "opencode", false), (Some("codex"), "opencode", false),
         ] {
-            assert_eq!(may_start(active, cli), want, "active {active:?}, listing {cli}");
+            assert_eq!((row(&rows, cli).list_may_start)(active), want, "active {active:?}, listing {cli}");
         }
     }
 
@@ -2082,6 +2173,125 @@ mod tests {
     #[test]
     fn a_stopped_opencode_cli_wakes_the_queue_without_naming_an_agent() {
         assert_eq!(other_event_agent(&ProviderEvent::CliStopped { cli: "opencode" }), None);
+    }
+
+    fn old_cli_of(provider: &str) -> &'static str {
+        match provider {
+            "codex" => "codex",
+            "opencode" => "opencode",
+            _ => "claude",
+        }
+    }
+
+    fn old_cli_label(cli: &str) -> &'static str {
+        match cli {
+            "codex" => "Codex",
+            "opencode" => "OpenCode",
+            _ => "Claude Code",
+        }
+    }
+
+    fn old_may_start(active: Option<&str>, cli: &str) -> bool {
+        match cli {
+            "opencode" => active == Some("opencode"),
+            _ => !matches!(active, Some("claude") | Some("opencode")),
+        }
+    }
+
+    fn old_must_wait_for_opencode(next_cli: &str, opencode_stopping: bool) -> bool {
+        next_cli != "opencode" && opencode_stopping
+    }
+
+    struct Stub {
+        running: std::sync::atomic::AtomicBool,
+        stopping: std::sync::atomic::AtomicBool,
+    }
+
+    impl Stub {
+        fn new() -> Arc<Stub> {
+            Arc::new(Stub { running: false.into(), stopping: false.into() })
+        }
+    }
+
+    impl CliHandle for Stub {
+        fn set_allowed(&self, _: bool) {}
+        fn shutdown(&self) {
+            use std::sync::atomic::Ordering::SeqCst;
+            if self.running.swap(false, SeqCst) {
+                self.stopping.store(true, SeqCst);
+            }
+        }
+        fn reap(&self) {}
+        fn is_running(&self) -> bool {
+            self.running.load(std::sync::atomic::Ordering::SeqCst)
+        }
+        fn is_stopping(&self) -> bool {
+            self.stopping.load(std::sync::atomic::Ordering::SeqCst)
+        }
+        fn abandon(&self, _: &str) {}
+        fn rss_mb(&self) -> u64 {
+            0
+        }
+    }
+
+    impl Cli {
+        fn stub(name: &'static str, handle: Arc<dyn CliHandle>) -> Cli {
+            Cli::new(name, Some(handle))
+        }
+    }
+
+    fn cli_rows_for_tests() -> Vec<Cli> {
+        vec![Cli::new("claude", None), Cli::stub("codex", Stub::new()), Cli::stub("opencode", Stub::new())]
+    }
+
+    #[test]
+    fn table_equals_the_old_chains_for_claude_codex_and_opencode() {
+        let rows = cli_rows_for_tests();
+        for provider in ["claude", "codex", "opencode", "gemini", "", "agy", "Codex", "claude-code"] {
+            assert_eq!(cli_of(provider), old_cli_of(provider), "cli_of({provider:?})");
+        }
+        for cli in ["claude", "codex", "opencode"] {
+            assert_eq!(cli_label(cli), old_cli_label(cli), "label {cli}");
+            for active in [None, Some("claude"), Some("codex"), Some("opencode")] {
+                assert_eq!((row(&rows, cli).list_may_start)(active), old_may_start(active, cli), "list_may_start active {active:?} listing {cli}");
+                for stopping in [false, true] {
+                    let stub = Stub::new();
+                    stub.running.store(stopping, std::sync::atomic::Ordering::SeqCst);
+                    if stopping {
+                        stub.shutdown();
+                    }
+                    let table: Vec<Cli> = rows.iter().map(|r| if r.name == "opencode" { Cli::stub("opencode", stub.clone()) } else { Cli::stub(r.name, Stub::new()) }).collect();
+                    assert_eq!(must_wait_for_stopping(cli, &table), old_must_wait_for_opencode(cli, stopping), "next {cli}, opencode stopping {stopping}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rows_keep_their_fixed_order_and_flags() {
+        let rows = cli_rows_for_tests();
+        let names: Vec<&str> = rows.iter().map(|r| r.name).collect();
+        assert_eq!(names, ["claude", "codex", "opencode"], "Claude first, unique names");
+        assert!(row(&rows, "opencode").plain && !row(&rows, "codex").plain && !row(&rows, "claude").plain);
+        assert!(row(&rows, "claude").handle.is_none() && row(&rows, "codex").handle.is_some());
+    }
+
+    #[test]
+    fn a_turn_for_another_cli_waits_while_any_row_is_stopping() {
+        let (codex, opencode) = (Stub::new(), Stub::new());
+        let rows = vec![Cli::stub("claude", Stub::new()), Cli::stub("codex", codex.clone()), Cli::stub("opencode", opencode.clone())];
+        for next in ["claude", "codex", "opencode"] {
+            assert!(!must_wait_for_stopping(next, &rows), "nothing is stopping: {next}");
+        }
+        codex.running.store(true, std::sync::atomic::Ordering::SeqCst);
+        codex.shutdown();
+        for next in ["claude", "opencode"] {
+            assert!(must_wait_for_stopping(next, &rows), "{next} must not start while codex dies");
+        }
+        assert!(!must_wait_for_stopping("codex", &rows), "only rows other than the next one count");
+        opencode.running.store(true, std::sync::atomic::Ordering::SeqCst);
+        opencode.shutdown();
+        assert!(must_wait_for_stopping("codex", &rows), "now opencode is stopping");
     }
 }
 

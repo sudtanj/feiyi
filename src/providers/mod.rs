@@ -3,6 +3,7 @@
 
 pub mod claude;
 pub mod claude_stream;
+pub mod antigravity_events;
 pub mod codex;
 pub mod opencode;
 pub mod opencode_events;

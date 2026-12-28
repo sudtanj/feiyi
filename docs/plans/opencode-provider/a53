@@ -1,0 +1,1 @@
+- MCP injection of zilong-router through `OPENCODE_CONFIG_CONTENT`, with its key kept in a 0600 file referenced by `{file:...}`; the built-in feiyi MCP server is not passed to OpenCode; the user's `opencode.json` is never read for writing or edited.

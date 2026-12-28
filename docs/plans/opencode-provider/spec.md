@@ -50,7 +50,7 @@ In scope, v1:
 - Modes from `GET /agent`: build, plan, and bypass.
 - Permission prompts through the existing approve and deny flow.
 - Tokens and cost per model into the usage ledger.
-- MCP injection of zilong-router and the built-in feiyi MCP server through `OPENCODE_CONFIG_CONTENT`; the user's `opencode.json` is never read for writing or edited.
+- MCP injection of zilong-router through `OPENCODE_CONFIG_CONTENT`, with its key kept in a 0600 file referenced by `{file:...}`; the built-in feiyi MCP server is not passed to OpenCode; the user's `opencode.json` is never read for writing or edited.
 - The default system prompt (including the Token Saver text, as for the other providers) sent in the prompt's `system` field.
 - The third slot in the one-CLI-at-a-time queue, the five `PASEO_OPENCODE_*` settings, `deprioritize` applied to the child, and README updates (provider list, the "One CLI at a time" row, the idle-cost sentence, the settings table, the MCP sections, the usage row).
 
@@ -110,7 +110,7 @@ Each item is written so QA can turn it into one test. "Fake server" means a test
 ### One-CLI-at-a-time queue
 
 15. WHEN the next queued turn is for opencode and Claude Code or Codex is active THE SYSTEM SHALL wait for running turns to finish, shut the active CLI down, then cold-start opencode, in FIFO order with turns from other providers.
-16. WHEN the next queued turn is for Claude or Codex and opencode is active THE SYSTEM SHALL wait for running opencode turns to finish and stop the `opencode serve` child before starting the other CLI, so that at no moment do two CLIs have a process.
+16. WHEN the next queued turn is for Claude or Codex and opencode is active THE SYSTEM SHALL wait for running opencode turns to finish, stop the `opencode serve` process group (the child and everything it started), and start the other CLI only after that group is gone, which SHALL happen within 2 seconds of the switch in the normal case, so that at no moment do two CLIs have a process.
 17. WHEN the model list for opencode is requested while another CLI is active THE SYSTEM SHALL answer from the disk cache without starting OpenCode, and WHEN no cache exists THE SYSTEM SHALL return an empty list and not start OpenCode.
 18. WHEN `PASEO_OPENCODE_MAX_ACTIVE` is a number N and N opencode turns are running THE SYSTEM SHALL queue the N+1st turn until one finishes. (boundary)
 
@@ -121,7 +121,7 @@ Each item is written so QA can turn it into one test. "Fake server" means a test
 21. WHEN no provider is connected THE SYSTEM SHALL return an empty model list and a turn started on opencode SHALL fail with a message that says to run `opencode auth login`. (error)
 22. WHEN a turn names a model id that is not in the current list, or has no slash THE SYSTEM SHALL fail the turn before any request to `prompt_async`, with a message naming the id. (error)
 23. WHEN a model id contains more than one slash THE SYSTEM SHALL split on the first slash only, so that provider `openrouter` and model `anthropic/claude-x` are sent as two fields. (boundary)
-24. WHEN a turn starts in mode `build` or `plan` THE SYSTEM SHALL send that name in the `agent` field, and WHEN the mode is `bypassPermissions` THE SYSTEM SHALL send `build` and answer every permission request with an allow without showing a prompt.
+24. WHEN a turn starts in mode `build` or `plan` THE SYSTEM SHALL send that name in the `agent` field, and WHEN the mode is `bypassPermissions` THE SYSTEM SHALL send `build` and answer permission requests with an allow without showing a prompt, except those criterion 50 rejects.
 
 ### Turns, streaming and cancel
 
@@ -152,15 +152,23 @@ Each item is written so QA can turn it into one test. "Fake server" means a test
 
 ### MCP injection and environment
 
-43. WHEN `PASEO_ZILONG_MCP_URL` is set THE SYSTEM SHALL pass a remote MCP entry named `zilong-router`, with the bearer key from `PASEO_ZILONG_API_KEY` when set, to the `opencode serve` child in the `OPENCODE_CONFIG_CONTENT` environment variable.
-44. WHEN `PASEO_DEBUG_MCP` is not off THE SYSTEM SHALL also pass the built-in `feiyi` MCP server in the same variable, with its token, and WHEN it is off THE SYSTEM SHALL omit it.
-45. WHEN neither MCP server is configured THE SYSTEM SHALL pass either no `OPENCODE_CONFIG_CONTENT` or an empty config object, and the server SHALL still start.
+43. WHEN `PASEO_ZILONG_MCP_URL` is set THE SYSTEM SHALL pass a remote MCP entry named `zilong-router` to the `opencode serve` child in `OPENCODE_CONFIG_CONTENT`; WHEN `PASEO_ZILONG_API_KEY` is set THE SYSTEM SHALL write it to a 0600 file under `PASEO_LITE_HOME` and reference it in that entry with `{file:/abs/path}`, so that no bearer value appears in the child's environment or in the config string. WHEN the real OpenCode does not support `{file:}` THE SYSTEM SHALL skip zilong-router for OpenCode, log one line, and never put the key in a variable. (`{file:}` support is unverified.)
+44. (Dropped for OpenCode.) THE SYSTEM SHALL NOT pass the built-in `feiyi` debug MCP server to `opencode serve`, whatever `PASEO_DEBUG_MCP` says.
+45. THE SYSTEM SHALL always pass `OPENCODE_CONFIG_CONTENT` with a `permission` block (`bash`, `edit`, `write`, `webfetch` set to ask; the plan agent read-only), and WHEN no MCP server is configured the block SHALL hold no MCP entries and the server SHALL still start.
 46. WHEN the daemon starts or stops the OpenCode server THE SYSTEM SHALL NOT create, edit or delete any `opencode.json` or other file in the user's OpenCode config directory. (QA checks file modification times before and after.)
-47. WHEN the child is spawned THE SYSTEM SHALL NOT put the daemon's own secrets in its environment, following the rule the README states for the other agents (`GH_TOKEN` excepted), and SHALL keep the secrets inside `OPENCODE_CONFIG_CONTENT` out of the daemon log. (error: a log line that prints the bearer key fails this item)
+47. WHEN the child is spawned THE SYSTEM SHALL give it only an allowlisted environment (`PATH`, `HOME`, `LANG`, `LC_*`, `TERM`, `TMPDIR`, `XDG_*`, `USER`, `SHELL`, proxy and CA variables, `GH_TOKEN`) plus `OPENCODE_SERVER_PASSWORD`, `OPENCODE_CONFIG_CONTENT` and `OPENCODE_DISABLE_AUTOUPDATE=1`, and SHALL keep the server password and every bearer value out of the daemon log, error messages, the stderr tail, `debug_status` and `daemon_status`. (error: a log line or status field that prints one fails this item)
 
 ### Documentation
 
 48. WHEN the change is merged THE SYSTEM SHALL have a README that names OpenCode as a third provider, extends the "One CLI at a time" row to three CLIs, covers the idle-cost sentence for `opencode serve`, lists the five variables in the settings table, mentions OpenCode in both MCP sections and the Usage row, and states which features OpenCode lacks (see non-goals).
+
+### Reliability and containment
+
+49. WHEN the SSE stream drops while the server is alive THE SYSTEM SHALL reconnect with a backoff of 1 second doubling to 10 seconds, ask the session status once after reconnecting and finish or continue the turn from it, and WHEN the stream stays down for 60 seconds THE SYSTEM SHALL fail the turn with a clear message and stop the server. (error)
+50. WHEN a permission request arrives THE SYSTEM SHALL reject it, even in bypass mode, if its permission is `external_directory` or `doom_loop` or its patterns or command match the secret-path or secret-variable rules, SHALL auto-allow with `once` only for a session whose live turn started in bypass mode, and SHALL ignore requests, events and usage for any session it did not start. (error)
+51. WHEN the opencode server is stopped by idle reaping, a CLI switch or daemon shutdown THE SYSTEM SHALL kill its whole process group (SIGTERM, up to 3 seconds, then SIGKILL, and again after the leader exits), and WHEN the daemon starts and finds a recorded opencode pid that is still `opencode serve` THE SYSTEM SHALL kill that group and SHALL NOT attach to it.
+52. WHEN any error, log line or status output is produced THE SYSTEM SHALL have removed the server password and bearer values from it, and SHALL NOT log the body of a `/config` response. (error)
+53. WHEN a session id, permission request id or working directory is empty, relative, contains NUL, `/`, `..` or a percent sequence that decodes to one, or a resumed session's `directory` differs from the agent's directory, THE SYSTEM SHALL send no request and fail the turn with a message. (error)
 
 ## Edge cases
 
@@ -196,7 +204,8 @@ These are deferred and must not be built in this change:
 - Image attachments. A message with an image sent to an opencode agent delivers the text and a note that images are not supported; it does not fail.
 - OpenCode v2.
 - Paseo's tool bridge plugin.
-- Per-server MCP toggles for opencode in the app. The two injected servers are always on when configured. Servers the user added in the app are not passed to OpenCode.
+- Per-server MCP toggles for opencode in the app. Zilong-router is on when configured. Servers the user added in the app are not passed to OpenCode.
+- A guard plugin for OpenCode (the secret-path and secret-variable rules apply to permission requests by string matching only; this is not a sandbox).
 - API-key handling. The user runs `opencode auth login` on the machine themselves.
 - Editing or reading the user's `opencode.json`.
 - Showing OpenCode plan or subscription limit windows.

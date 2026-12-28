@@ -4,203 +4,255 @@ Spec: `docs/plans/opencode-provider/spec.md` (authoritative for scope and accept
 
 ## 1. Architecture decision
 
-OpenCode becomes the third agent CLI. One `opencode serve` child on 127.0.0.1 serves every OpenCode agent in every project. The daemon talks to it over plain HTTP/1.1 and one SSE stream. The adapter mirrors `src/providers/codex.rs` in shape: shared state behind a `Mutex`, a generation counter, `ensure_started`, `on_exit`, `reap`, `warm_up`, `abandon`, `interrupt`, `list_models` cached on disk, `debug_status`, `shutdown`, `set_allowed`. It reports through the same `ProviderEvent` channel, so the manager stays the single owner of agent state and no new event variant is needed.
+OpenCode becomes the third agent CLI. One `opencode serve` child on 127.0.0.1 serves every OpenCode agent in every project. The daemon talks to it over plain HTTP/1.1 and one SSE stream. The adapter mirrors `src/providers/codex.rs` in shape: shared state behind a `Mutex`, a generation counter, `ensure_started`, `on_exit`, `reap`, `warm_up`, `abandon`, `interrupt`, `list_models` cached on disk, `debug_status`, `shutdown`, `set_allowed`. It reports through the same `ProviderEvent` channel, so the manager stays the single owner of agent state. One variant is new: `ProviderEvent::CliStopped { cli }`, sent when an OpenCode process group is confirmed gone, so the manager re-runs `pump()` without waiting for the 2 s tick (AC 16).
 
-HTTP client: `Cargo.toml` has no HTTP client. It has `tokio` (features `rt, macros, net, process, io-util, sync, time, fs, signal`), `axum` (server only), `tokio-tungstenite` (WebSocket) and `base64`. There is no `reqwest` or `hyper` as a direct dependency. The plan adds no dependency. A hand-rolled HTTP/1.1 client over `tokio::net::TcpStream` is about 250 lines: one connection per request with `Connection: close`, `Content-Length`, chunked and read-until-EOF response bodies, and an incremental chunk decoder plus SSE parser for the event stream. The target is loopback plain HTTP only, so TLS, redirects, keep-alive and proxies are out.
+HTTP client (lead decision 1): `Cargo.toml` has no HTTP client and the plan adds none, and does not hand-roll a parallel one. `src/push.rs` already holds an HTTP/1.1 request path (`request_via`, `parse_response`, `dechunk`, tests at `push.rs:244-289`) that is TLS-only and lenient. The plan moves the response parsing into a small shared `src/http1.rs`, hardens it, and has both `push.rs` and the OpenCode adapter use it. Only the SSE reader is new code: a byte-limited incremental reader over `tokio::net::TcpStream` in `opencode_http.rs`.
 
-### Decisions the plan makes where the spec is silent or ambiguous
+### Lead decisions applied (final, not reopened)
+
+| # | Decision |
+|---|---|
+| L1 | Shared `src/http1.rs`: `parse_response`, `dechunk`, `split_head`, `build_request`, `exchange` over any `AsyncRead + AsyncWrite` stream. `push.rs` keeps its public functions and its tests unchanged; its TLS `request_via` calls `http1::exchange`. Hardening listed in section 3.1. |
+| L2 | The built-in `feiyi` debug MCP server is not passed to OpenCode. AC 44 is dropped for OpenCode. `zilong-router` is passed, with its key referenced as `{file:/abs/path}` pointing at a 0600 file under `PASEO_LITE_HOME`. Nothing secret appears in `OPENCODE_CONFIG_CONTENT` or in the child's variables. `{file:}` support is unverified; if the real binary does not support it, zilong is not injected for OpenCode and the daemon logs one line saying so. The key never goes in a variable. |
+| L3 | `OPENCODE_CONFIG_CONTENT` always carries a `permission` block: `bash`, `edit`, `write`, `webfetch` set to `ask` for the build agent, and the plan agent read-only. Bypass answers `once` only for a session with a live bypass turn and never auto-allows `external_directory` or `doom_loop` (those are rejected). Every `permission.asked`, bypass included, is checked with the `guard.rs` matchers (`names_secret_path`, `reads_secret_env`) against its patterns and command; a match is rejected. OpenCode's `auth.json` path joins `SECRET_PATHS`. AC 45 relaxes to "no MCP entries when no MCP is configured" because the config content is always present. A guard plugin for OpenCode is deferred (non-goal), with the string-matching caveat in the README. |
+| L4 | The child's variables are an allowlist: `PATH`, `HOME`, `LANG`, `LC_*`, `TERM`, `TMPDIR`, `XDG_*`, `USER`, `SHELL`, proxy and CA variables (`HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY`, lower-case forms, `SSL_CERT_FILE`, `SSL_CERT_DIR`, `NODE_EXTRA_CA_CERTS`, `CURL_CA_BUNDLE`), `GH_TOKEN`; plus `OPENCODE_SERVER_PASSWORD`, `OPENCODE_CONFIG_CONTENT`, `OPENCODE_DISABLE_AUTOUPDATE=1`. Provider keys such as `ANTHROPIC_API_KEY` are not passed; the user logs in with `opencode auth login`. The README says plainly that the password protects against other local users and browsers, not against the agent's own shells, and names bwrap or a separate uid as the upgrade path. |
+| L5 | The child runs in its own process group (`process_group(0)`). Kill is `libc::killpg` SIGTERM, wait up to 3 s, then SIGKILL on the group, and again after `child.wait()` returns, in `reap`, `abandon` release, `hand_machine_to` and `shutdown`. `PR_SET_PDEATHSIG` is a secondary measure: new code, set in a `pre_exec` from the runtime thread (the runtime is current-thread, `main.rs:125`). A pid file under the state dir backs a startup sweep: if `/proc/<pid>/cmdline` is `opencode serve`, the group is killed; the daemon never attaches. AC 16 now reads "old process group gone within 2 s", and the next CLI does not start until `CliStopped` arrives. |
+| L6 | Port: the plan prefers `--port 0` and a bound port parsed from the ready line, but both are unverified (section 12), so the plan uses the free-port pick with 3 attempts in total (D7 confirmed). Switching to `--port 0` is a one-function change once a real install confirms the ready line. The password is never sent before the child printed the ready line and is still alive. Every address is the literal `127.0.0.1`. |
+| L7 | Paths and ids: `encode_segment` encodes `/` and rejects `.`, `..` and empty. Session ids and permission request ids must match `^[A-Za-z0-9_-]{1,64}$` (hand-written check, no regex crate). `cwd` must be absolute, free of NUL, and is canonicalised. On resume the session's `directory` is compared with the agent's `cwd` and a mismatch fails the turn. SSE events are routed only for sessions in `session_agent`, and the envelope `directory` is cross-checked; unknown sessions are ignored (no prompt, no auto-allow, no usage). A reply id must belong to the agent that raised it. The neutral cwd is an empty 0700 directory outside the state dir. The e2e adds a `%`-containing cwd; if double decoding is real, such directories are refused. |
+| L8 | Redaction: the password and any bearer value are stripped from every error string, log line, stderr tail, `debug_status` and `daemon_status`. `/config` bodies are never logged. |
+| L9 | Capacity and monitoring: the OpenCode server's RSS plus its descendants feeds capacity `observe()`; `add_proc_info` gets an `opencode` branch; `debug_status` gains the fields in section 3.3; `daemon_status` warns when `lastEventSecs` exceeds `PASEO_STALL_SECS`; README gets pids-limit, systemd and Docker notes; the Usage card says "no cost reported" when OpenCode sent no cost. Release gate: measure `opencode serve` RSS, pids and threads on a 1 GB box before release. No `build.yml` change. |
+| L10 | Critic fixes: `empty` and `fallback` fake scenarios; more unverified items; D4 stays with its note text tested; `"auth login"` is not added to `retryable_error` (the message already contains `not connected`); `forget` and the `Tracker` map bounds are specified; `slots("opencode")` on `auto` under-allows and is left as is; the permission request shape cites `codex_events.rs:186` and `:234`. |
+
+### Planner decisions where the spec is silent
 
 | # | Decision | Why |
 |---|---|---|
-| D1 | Hand-rolled HTTP client, no new crate. | The binary is built with `opt-level = "z"` for small machines. `reqwest` pulls hyper, h2, tls and dozens of crates for a loopback-only need. |
-| D2 | A third new file, `src/providers/opencode_http.rs`, next to the two the lead named. | Keeps the client and its pure parsers testable alone and keeps `opencode.rs` near the size of `codex.rs`. The lead can veto; folding it into `opencode.rs` changes nothing else. |
-| D3 | Subscribe to `GET /global/event` first and fall back to `GET /event` on HTTP 404. The reader accepts both the plain event and the envelope `{ "directory": ..., "payload": { "type", "properties" } }`. | OpenCode keeps one instance per directory, and `/event` may only carry events of the directory in its request. One stream for many projects (AC 7, AC 31) needs the global stream. I could not verify this without an install. It is the first item in section 12. |
-| D4 | Model listing starts the OpenCode server only while `active_cli == Some("opencode")`. With no active CLI it serves the disk cache or an empty list with the note. | Codex listing may start when no CLI is active (`codex_may_start`, manager.rs:865). With two such CLIs a first snapshot request would start both processes and break AC 15 and 16. OpenCode is the heaviest process, so it takes the strict rule. Cost: on a fresh install the OpenCode model picker stays empty until the first OpenCode turn has run. The default model is used meanwhile. |
-| D5 | Modes are static (`build`, `plan`, `bypassPermissions`); `GET /agent` is not called in v1. | AC 2 is a pure function. A call to `/agent` adds an endpoint that can drift and fails no acceptance criterion. A missing custom agent surfaces as `session.error`. |
-| D6 | `PASEO_OPENCODE_IDLE_SECS=0` means never reap. | AC 14 boundary. Codex's `reap` would stop the child at once with 0. |
-| D7 | AC 10 reads as at most 3 spawn attempts in total for a daemon-chosen port (the fourth never happens). A fixed `PASEO_OPENCODE_PORT` gets exactly one attempt. | "Retry up to 3 times" and "the fourth attempt does not happen" only agree on this reading. |
-| D8 | On Linux the child gets `PR_SET_PDEATHSIG = SIGKILL` through a second `pre_exec` closure. | Spec edge case "child must not outlive the daemon" on a daemon crash. Safe because `main.rs:125` builds a current-thread runtime, so the forking thread lives as long as the daemon. |
-| D9 | Reasoning tokens are added to `output` in the ledger. | `usage::Counters` has no reasoning field and providers bill reasoning as output. The cost comes from OpenCode and is not recomputed. |
-| D10 | Permission reply route is `POST /permission/{requestID}/reply` with `{"reply":"once"|"reject"}`. On HTTP 404 it retries once on the legacy `POST /session/{id}/permissions/{pid}` with `{"response":"once"|"reject"}`. Allow always uses `once`, never `always`. | Spec names the event `permission.asked` but not the route. `always` would persist an allow rule in the user's OpenCode state. |
-| D11 | A missing binary shows as an unavailable provider (open question 4). | `provider_entries` (rpc.rs:713) already marks a missing Claude or Codex binary `"status": "unavailable"`. |
-| D12 | Bypass mode id is `bypassPermissions` (open question 1). The engineer greps the embedded app (`--features app`, `FEIYI_APP_DIST`) for how it styles danger modes and reports. | Spec default. |
-| D13 | The company lead prompt is not added to an OpenCode agent's system prompt. | Roles are a non-goal and the lead prompt refers to sub-agents OpenCode does not get. The default prompt, appended prompt, agent prompt and Token Saver text are kept. |
-| D14 | Slash commands: `list_commands` returns an empty list for OpenCode. A typed `/compact` goes to OpenCode as plain text. | Non-goal. `claude_commands(cwd)` would list Claude's commands. |
-| D15 | Server password: the daemon sets a random `OPENCODE_SERVER_PASSWORD` per launch and sends HTTP Basic `opencode:<password>` on every request. | Spec edge case. A version that ignores the variable ignores the header, so this is safe either way. The README records whether the tested version enforces it. |
-| D16 | No per-model context window, no `Usage` events, so the app's context meter stays empty for OpenCode and `needs_compaction` (manager.rs:~905) is never true. | Non-goal: no auto-compact. |
+| D2 | New files: `src/http1.rs`, `src/providers/opencode_http.rs` (SSE reader, encoders, id checks), `src/providers/opencode_events.rs`, `src/providers/opencode.rs`. | Lead named two; the shared HTTP piece and the transport helpers need homes that are testable alone. |
+| D3 | Subscribe to `GET /global/event` first, fall back to `GET /event` on 404. The reader accepts the plain event and the envelope `{directory, payload}`. | OpenCode keeps one instance per directory, so `/event` may carry only one directory's events. Unverified; first item in section 12. |
+| D4 | Model listing starts the OpenCode server only while `active_cli == Some("opencode")`. Otherwise it serves the cache, or an empty list with the note "Start an OpenCode chat to load models" (tested). | `codex_may_start` allows a start with no active CLI; two such CLIs on a first snapshot would both start. Cost: the picker is empty until the first OpenCode turn when no cache exists. |
+| D5 | Modes are static; `GET /agent` is not called. | AC 2 is a pure function. |
+| D6 | `PASEO_OPENCODE_IDLE_SECS=0` means never reap. | AC 14 boundary. |
+| D7 | At most 3 spawn attempts in total for a daemon-chosen port; a fixed `PASEO_OPENCODE_PORT` gets one. | AC 10 reading. |
+| D9 | Reasoning tokens add to `output` in the ledger. | `Counters` has no reasoning field. |
+| D10 | Permission reply route `POST /permission/{id}/reply` with `{"reply":"once"\|"reject"}`; on 404 one retry on the legacy `POST /session/{sid}/permissions/{pid}` with `{"response":...}`. Never `always`. | `always` would persist a rule in OpenCode's state. |
+| D11 | A missing binary lists as an unavailable provider. | `provider_entries` already does this for Claude and Codex. |
+| D12 | Bypass mode id is `bypassPermissions`; the engineer checks the app's danger styling and reports. | Spec default. |
+| D13 | The company lead prompt is not added for OpenCode. | Roles are a non-goal. |
+| D14 | `list_commands` returns `[]` for OpenCode; a typed `/compact` goes through as text. | Slash commands are a non-goal. |
+| D15 | Random per-launch `OPENCODE_SERVER_PASSWORD`, sent as HTTP Basic `opencode:<password>` only after the ready line. | A version that ignores it ignores the header. |
+| D16 | No `Usage` events and no context window for OpenCode, so the context meter stays empty and `needs_compaction` is never true. | No auto-compact. |
+| D17 | The neutral cwd is `<runtime dir>/feiyi-opencode-<uid>` created 0700 and empty. The runtime dir is `$XDG_RUNTIME_DIR` when set, else `std::env::temp_dir()`. It is never under `PASEO_LITE_HOME`. | The state dir holds secrets; OpenCode must not treat it as a project. |
 
 ### Alternatives rejected
 
-1. `reqwest` or `hyper` client: dependency weight, see D1. axum 0.7 already compiles hyper, but without its client features, so a direct dependency would still add code.
-2. A shared `Cli` trait or refactor of `codex.rs` into a generic "shared server provider": large diff, risk to the working Codex path. The lead ruled it out.
-3. `enum Cli` replacing `&'static str`: touches `active_cli: Option<&'static str>` in about 25 places including `schedules.rs`, `rpc_ext.rs`, `mcp_server.rs`. The `&'static str` plus helper keeps the diff to `match` arms (section 4).
-4. One `opencode serve` per agent or per project: breaks the one-process memory goal.
-5. Attaching to an already running OpenCode (`opencode attach`, port 4096): the spec forbids attaching to a server the daemon did not start.
-6. Writing MCP entries into the user's `opencode.json`: forbidden by AC 46. The daemon uses `OPENCODE_CONFIG_CONTENT`.
-7. A separate `tests/opencode.rs`: the harness (`start_with`, `connect`, `recv_until`) is private to `tests/e2e.rs` and CI runs only `--test e2e`. Appending to `e2e.rs` reuses everything and needs no workflow edit. A `tests/common` refactor touches 3000 lines.
-8. Fake OpenCode as an in-process server on a fixed port: the daemon picks the port, and a fixed port clashes with AC 9's pre-bind check. The fake runs as a child instead (section 8).
-
+1. `reqwest` or `hyper`: weight for a loopback need, and lead decision 1.
+2. A parallel hand-rolled client next to `push.rs`: two parsers to harden. One shared `http1.rs` instead.
+3. A shared provider trait or a refactor of `codex.rs`: large diff, risk to the working path.
+4. `enum Cli` replacing `&'static str`: about 25 touch points in `schedules.rs`, `rpc_ext.rs`, `mcp_server.rs`. A `match` over the string plus helpers keeps the diff small.
+5. One server per agent or per project: breaks the one-process memory goal.
+6. Attaching to a running OpenCode: the spec forbids it.
+7. Writing MCP entries into the user's `opencode.json`: forbidden by AC 46.
+8. A separate `tests/opencode.rs`: the harness is private to `tests/e2e.rs` and CI runs only `--test e2e`.
+9. A fake OpenCode inside the test process: the daemon picks the port and spawns a process anyway (section 8).
+10. A guard plugin for OpenCode: deferred.
 ## 2. File-by-file changes
 
 ### New files
 
 | File | Content |
 |---|---|
-| `src/providers/opencode_http.rs` | Loopback HTTP/1.1 client, percent-encoding, incremental chunk decoder, incremental SSE parser. No `serde` types beyond `Value`. |
-| `src/providers/opencode_events.rs` | Pure event mapping: `Tracker` per turn turns OpenCode events into `Step` values; model list builder; model id splitter; delivery check; cache parser. No I/O, no channels. |
-| `src/providers/opencode.rs` | The adapter: process lifecycle, SSE task, turns, permissions, abort, models, status. Contains `#[path = "opencode_events.rs"] mod events;` only if the engineer wants the codex layout; the plan uses `pub mod` entries in `providers/mod.rs` instead, so the pure module is importable from `usage`/`manager` tests. |
+| `src/http1.rs` | Shared HTTP/1.1 pieces used by `push.rs` and the OpenCode adapter: `split_head`, `parse_response` (hardened), `dechunk` (hardened), `build_request`, `exchange`. Pure except `exchange`. |
+| `src/providers/opencode_http.rs` | `Client` (loopback, plain HTTP, non-streaming calls through `http1::exchange`), `SseReader` (new, byte-limited, incremental), `encode_segment`, `percent_encode`, `valid_id`, `basic_auth`. |
+| `src/providers/opencode_events.rs` | Pure event mapping: `Tracker` per turn, `Step`, model list builder, model id splitter, delivery check, cache parser. No I/O, no channels. |
+| `src/providers/opencode.rs` | The adapter: process group lifecycle, SSE task, turns, permissions, abort, models, status, pid file sweep. |
 
 ### Changed files
 
 | File:line | Change |
 |---|---|
-| `Cargo.toml:5` | Description string: add OpenCode. No dependency change. |
-| `src/config.rs:32` (struct) and `:185-194` (`Config::load`) | Add `opencode_bin: String` (`PASEO_OPENCODE_BIN`, default `opencode`), `opencode_idle: Duration` (`PASEO_OPENCODE_IDLE_SECS`, 300), `opencode_max_active: capacity::Mode` (`PASEO_OPENCODE_MAX_ACTIVE`, auto), `opencode_keep_warm: bool` (`PASEO_OPENCODE_KEEP_WARM`, true), `opencode_port: Option<u16>` (`PASEO_OPENCODE_PORT`, unset). Port parsing is a pure `parse_port(Option<&str>) -> Option<u16>`: 0, non-numeric and over-range values give `None` and a `crate::warn!`. Doc comment at `:57` ("claude / codex") gains OpenCode. |
-| `src/main.rs:47` (HELP title), `:62-65` | Title names OpenCode. Add `PASEO_OPENCODE_IDLE_SECS` and `PASEO_OPENCODE_PORT` lines. |
+| `Cargo.toml:5` | Description string. No dependency change. |
+| `src/main.rs:47, 62-65` | `mod http1;`; HELP title names OpenCode; two new variable lines. |
+| `src/config.rs:32, 57, 185-194` | Five fields: `opencode_bin`, `opencode_idle`, `opencode_max_active`, `opencode_keep_warm`, `opencode_port: Option<u16>`, with a pure `parse_port`. |
+| `src/push.rs:160-211` | `request_via` calls `http1::exchange` and `http1::parse_response`; `parse_response` and `dechunk` stay as thin re-exports so the existing tests at `:244-289` pass unchanged. A cut-off body still returns whole chunks for push (a `Truncation::KeepWhole` argument); OpenCode passes `Truncation::Error`. |
+| `src/guard.rs:25` | `SECRET_PATHS` gains OpenCode's `auth.json`: `/.local/share/opencode/auth.json` and `/opencode/auth.json` (covers `XDG_DATA_HOME`). Add a test beside the existing guard tests. |
 | `src/providers/mod.rs:4-7` | `pub mod opencode; pub mod opencode_events; pub mod opencode_http;` |
-| `src/providers/mod.rs:62-77` | Add `opencode_modes()`; `default_mode` returns `build` for `opencode`; `modes_for` becomes a three-arm `match`. |
-| `src/providers/mod.rs:139-141` | `is_supported` accepts `opencode`. |
-| `src/providers/mod.rs:250-262` | Extend tests (AC 1, AC 2). |
-| `src/usage.rs:78-82` | New variant `Sample::Step { model: String, counters: Counters }`: a per-step delta, not a running total. |
-| `src/usage.rs:290-312` (`Ledger::record`) | Early branch for `Sample::Step`: book `counters` as is under `model`, add to `agent.total`, leave `agent.key` and `agent.cursor` alone, no LiteLLM pricing, so cost 0 stays 0. A zero-token zero-cost step books nothing. |
-| `src/mcp.rs:1-15`, after `:264` | Doc comment gains OpenCode. New `pub fn opencode_config(cfg) -> Option<String>` plus `opencode_config_for` (pure) and `pub fn opencode_env_strip(vars: impl Iterator<Item = String>) -> Vec<String>` (pure). |
-| `src/manager.rs` | See section 4 for every line. |
-| `src/rpc.rs:213, 237-257, 262-266, 273-288, 535-559, 567, 713-734` | Provider lists, model listing, snapshot, push. See section 4.2. |
-| `src/rpc_ext.rs:145, 277-281, 370, 384, 446, 597` | See section 4.2. |
-| `src/schedules.rs:177` | Error text names three providers. `require_room` (`:603`) needs no edit: it calls `cli_of` and `slots`. |
-| `src/mcp_server.rs:149, 372, 424, 496, 649` | Debug status and config echo for OpenCode. |
-| `tests/e2e.rs:164-211` and a new section at the end | Default env gets `PASEO_OPENCODE_BIN=/nonexistent/opencode`; daemon stderr goes to `dir/daemon.log` instead of null; fake OpenCode and the OpenCode tests. |
+| `src/providers/mod.rs:29-51` | New variant `CliStopped { cli: &'static str }`. |
+| `src/providers/mod.rs:62-77, 139-141` | `opencode_modes()`, `default_mode`, three-arm `modes_for`, `is_supported`. |
+| `src/providers/mod.rs:250-262` | Tests (AC 1, AC 2). |
+| `src/usage.rs:25-37` | `Counters.unpriced: u64` (`#[serde(default)]`): tokens booked with no reported cost. Summed in `add`; zero in `since`. |
+| `src/usage.rs:78-82` | `Sample::Step { model: String, counters: Counters }` with `unpriced` set when the part carried no `cost`. |
+| `src/usage.rs:290-312` | `Ledger::record` branch for `Sample::Step`: book as is, no LiteLLM pricing, leave `key` and `cursor` alone. |
+| `src/usage.rs:~440` (`model_reports`) | When a model's `unpriced > 0` and its cost is 0, add a detail row `Cost: no cost reported`. The numeric balances stay. |
+| `src/mcp.rs:1-15`, after `:264` | `opencode_config(cfg) -> Option<String>` (always `Some` now), `opencode_config_for`, `opencode_env(vars) -> Vec<(String,String)>` (allowlist), `write_opencode_key_file(cfg) -> io::Result<Option<PathBuf>>` (0600 file under `cfg.home`). |
+| `src/capacity.rs:238` | No change to `observe`; the manager passes a larger `peak_mb` (see `manager.rs` row for `update_capacity`). |
+| `src/manager.rs` | Section 4.1. |
+| `src/rpc.rs`, `src/rpc_ext.rs`, `src/schedules.rs` | Section 4.2. |
+| `src/mcp_server.rs:31, 149, 372, 424, 496, 590-650` | Section 4.2: `INSTRUCTIONS` text, tool description, `add_proc_info` branch, debug fields. Tool names unchanged. |
+| `contrib/feiyi.service` | A commented `Environment=PATH=...` and `Environment=PASEO_OPENCODE_BIN=/abs/path/opencode` example with a note that systemd user units have a short `PATH`. |
+| `tests/e2e.rs:164-211` and a new section | Default env `PASEO_OPENCODE_BIN=/nonexistent/opencode`; daemon stderr to `dir/daemon.log`; fake OpenCode and tests. |
 | `README.md` | Section 9. |
 
-No change needed (checked): `src/limits.rs` (`custom_endpoint` returns `true` for unknown providers, so `windows("opencode")` is empty, which matches the non-goal), `src/daemon_config.rs` (`enabled` and `additionalModels` are keyed by provider id, so `providers.opencode.*` works; `UserServer` flags stay claude and codex only), `src/capacity.rs` (no per-provider figure), `src/store.rs`, `src/company.rs`.
-
+No change needed (checked): `src/limits.rs` (`custom_endpoint` returns `true` for unknown providers, so `windows("opencode")` is empty), `src/daemon_config.rs` (`enabled`, `additionalModels` are keyed by provider id; the user-server flags stay claude and codex), `src/store.rs`, `src/company.rs`, `.github/workflows/build.yml`.
 ## 3. Module interfaces
 
-### 3.1 `opencode_http.rs`
+### 3.1 `src/http1.rs` (shared) and `opencode_http.rs`
 
 ```rust
-pub struct Client { /* addr 127.0.0.1:port, Authorization header value */ }
-pub struct Response { pub status: u16, pub body: Vec<u8> }
-
-impl Client {
-    pub fn new(port: u16, password: &str) -> Client;
-    /// One request, one connection, `Connection: close`. `dir` goes into the `directory`
-    /// query parameter and the `x-opencode-directory` header, both percent-encoded.
-    /// Whole call (connect, write, read) is bounded by `timeout`. Body cap 16 MiB.
-    pub async fn request(&self, method: &str, path: &str, dir: Option<&str>, body: Option<&Value>, timeout: Duration) -> Result<Response, String>;
-    /// `request` plus: non-2xx becomes `Err("HTTP {status}: {clipped body}")`, empty body becomes `Value::Null`.
-    pub async fn json(&self, method: &str, path: &str, dir: Option<&str>, body: Option<&Value>, timeout: Duration) -> Result<Value, String>;
-    /// GET with no timeout after the headers; the headers must arrive within 30 s.
-    /// A 404 is returned as `Err("HTTP 404")` so the caller can fall back.
-    pub async fn open_events(&self, path: &str, dir: Option<&str>) -> Result<EventStream, String>;
-}
-
-pub struct EventStream { /* TcpStream, ChunkDecoder or identity, SseParser */ }
-impl EventStream {
-    /// The next `data:` payload (joined lines of one SSE event). `Ok(None)` on clean EOF.
-    pub async fn next_event(&mut self) -> Result<Option<String>, String>;
-}
-
-pub fn percent_encode(s: &str) -> String;                 // keeps A-Za-z0-9 - _ . ~ and '/', encodes every other UTF-8 byte
-pub fn target(path: &str, dir: Option<&str>) -> String;   // path with ?directory= or &directory= appended
-pub fn basic_auth(password: &str) -> String;              // "Basic base64(opencode:password)"
-
-// Pure, incremental, split-point independent:
-pub struct ChunkDecoder; impl ChunkDecoder { pub fn new() -> Self; pub fn feed(&mut self, bytes: &[u8]) -> Result<Vec<u8>, String>; pub fn done(&self) -> bool; }
-pub struct SseParser;    impl SseParser    { pub fn new() -> Self; pub fn feed(&mut self, bytes: &[u8]) -> Vec<String>; } // drops events over 8 MiB
-pub fn parse_head(head: &[u8]) -> Result<(u16, Vec<(String, String)>), String>;
+// http1.rs
+pub enum Truncation { KeepWhole, Error }              // push.rs keeps whole chunks; OpenCode errors
+pub struct Head { pub status: u16, pub headers: Vec<(String, String)>, pub body_start: usize }
+pub fn split_head(raw: &[u8]) -> Result<Head, String>;
+pub fn parse_response(raw: &[u8], max_body: u64, t: Truncation) -> Result<(u16, Vec<u8>), String>;
+pub fn dechunk(body: &[u8], max_body: u64, t: Truncation) -> Result<Vec<u8>, String>;
+pub fn build_request(method: &str, path: &str, host: &str, headers: &[(&str, &str)], body: Option<&[u8]>) -> Result<Vec<u8>, String>;
+pub async fn exchange<S: AsyncRead + AsyncWrite + Unpin>(s: &mut S, request: &[u8], max: u64, timeout: Duration) -> Result<Vec<u8>, String>;  // write, flush, read to EOF with the cap enforced while reading
 ```
 
-Percent-encoding of `/` is left alone in both carriers; `decodeURIComponent` returns `/` unchanged. Every path segment that comes from outside (session id, permission id) goes through `percent_encode` before it enters a path, so a tampered stored session id cannot add a query or a second request line.
+Hardening, all in `http1.rs` and all unit tested (lead decision 1 and security item 7):
+- Head cap 64 KiB; no end of head inside the cap is an error.
+- The status line must be `HTTP/1.x NNN` with a three-digit code.
+- A header block containing a bare LF (not preceded by CR) or a NUL byte is rejected.
+- `Content-Length` together with `Transfer-Encoding`, or two `Content-Length` headers, is rejected. A non-numeric `Content-Length` is rejected.
+- A chunk size is hex, parsed as `u64` with checked arithmetic, at most 16 hex digits and never larger than the remaining body cap. Chunk extensions after `;` are skipped. A chunk not followed by CRLF is an error.
+- The body cap is enforced while reading (`exchange` stops at `max + head cap` bytes and errors), not after.
+- Text is decoded lossily (`String::from_utf8_lossy`) at the edge only.
+- `build_request` writes the request line from fixed text plus values the caller already encoded; it rejects `\r`, `\n` and NUL in the method, path, and every header name and value, and writes `Host: 127.0.0.1:<port>` from the caller. The `Authorization` value is rejected on the same rule.
+
+```rust
+// opencode_http.rs
+pub struct Client { /* 127.0.0.1:port, Authorization value */ }
+impl Client {
+    pub fn new(port: u16, password: &str) -> Result<Client, String>;      // password rejected if it holds \r \n NUL
+    /// Whole call (connect, write, read) bounded by `timeout`; body cap 16 MiB. `dir` goes in the
+    /// `directory` query and the `x-opencode-directory` header, percent-encoded.
+    pub async fn request(&self, method: &str, path: &str, dir: Option<&str>, body: Option<&Value>, timeout: Duration) -> Result<(u16, Vec<u8>), String>;
+    /// Non-2xx becomes `Err("HTTP {status}: {body, clipped, redacted}")`; empty body is `Value::Null`.
+    pub async fn json(&self, method: &str, path: &str, dir: Option<&str>, body: Option<&Value>, timeout: Duration) -> Result<Value, String>;
+    pub async fn open_events(&self, path: &str, dir: Option<&str>) -> Result<SseReader, String>;   // headers within 30 s; 404 is Err("HTTP 404")
+}
+
+/// New code. Reads a chunked or plain `text/event-stream` body from a `TcpStream`.
+pub struct SseReader { /* stream, optional incremental ChunkReader, line buffer */ }
+impl SseReader {
+    /// The next event's joined `data:` lines, or `Ok(None)` on EOF.
+    pub async fn next_event(&mut self) -> Result<Option<String>, String>;
+}
+```
+
+`SseReader` rules: a byte-limited line reader; an event is capped at 1 MiB while it is being buffered (an over-long event is dropped, logged at debug, and reading continues after the next blank line); a line ending is CR, LF or CRLF; a leading BOM is ignored; invalid UTF-8 is replaced lossily; `data:` lines join with `\n`; `:` comments, `event:`, `id:` and `retry:` are ignored. The chunk layer is an incremental decoder with the same hex and cap rules as `dechunk`, because the stream has no end to decode.
+
+```rust
+pub fn percent_encode(s: &str) -> String;       // keeps A-Za-z0-9 - _ . ~ and '/'; encodes every other UTF-8 byte
+pub fn encode_segment(s: &str) -> Result<String, String>;   // encodes '/' too; rejects "", ".", ".."
+pub fn target(path: &str, dir: Option<&str>) -> String;     // appends ?directory= or &directory=
+pub fn valid_id(s: &str) -> bool;               // ^[A-Za-z0-9_-]{1,64}$ without the regex crate
+pub fn valid_cwd(s: &str) -> Result<std::path::PathBuf, String>;   // absolute, no NUL, canonicalised
+pub fn basic_auth(password: &str) -> String;
+```
+
+Every path built from a stored or server-supplied id goes through `valid_id` first and `encode_segment` second.
 
 ### 3.2 `opencode_events.rs`
 
 ```rust
-/// What one OpenCode event means for one turn. The adapter turns these into `ProviderEvent`s.
 pub enum Step {
-    Busy,                         // first busy: adapter emits TurnStarted once
-    Timeline(Value),              // assistant_message / reasoning / tool_call / notification item
-    Spend(crate::usage::Sample),  // Sample::Step, already deduplicated by part id
-    Permission(Ask),              // non-bypass: adapter emits ProviderEvent::Permission and waits
-    AutoAllow { request_id: String },   // bypass: adapter replies `once` without a prompt
-    Idle,                         // turn finished
-    Failed(String),               // session.error text, unchanged
-    Aborted,                      // MessageAbortedError (only meaningful while aborting)
+    Busy,                              // adapter emits TurnStarted once
+    Timeline(Value),
+    Spend(crate::usage::Sample),       // Sample::Step, deduplicated by part id
+    Permission(Ask),                   // prompt the user
+    Reply { request_id: String, reply: &'static str },   // adapter posts once or reject at once, no prompt
+    Idle,
+    Failed(String),
+    Aborted,
 }
-pub struct Ask { pub request_id: String, pub request: Value }   // `request` is the feiyi permission JSON
+pub struct Ask { pub request_id: String, pub request: Value }
 
-pub struct Tracker { /* session id, started_at_ms, fallback model label, bypass, roles, part progress, steps seen, tool status, stash */ }
+pub struct Tracker { /* session, started_at_ms, fallback model, bypass, roles, part progress, steps seen, tool status, stash */ }
 impl Tracker {
     pub fn new(session_id: &str, started_at_ms: u64, fallback_model: &str, bypass: bool) -> Tracker;
-    /// One event, already unwrapped. Events for other sessions give no steps.
-    pub fn apply(&mut self, event: &Value) -> Vec<Step>;
-    /// Reconcile from `GET /session/{id}/message` after a stream gap: runs every part of
-    /// assistant messages created at or after `started_at_ms` through the same path as live events.
-    pub fn apply_messages(&mut self, messages: &Value) -> Vec<Step>;
-    /// Tool rows still `running` closed as `completed`, for the final sweep at idle.
+    pub fn apply(&mut self, event: &Value) -> Vec<Step>;          // other sessions give nothing
+    pub fn apply_messages(&mut self, messages: &Value) -> Vec<Step>;   // reconcile after a stream gap
     pub fn close_open_tools(&mut self) -> Vec<Value>;
     pub fn busy_seen(&self) -> bool;
 }
-
-pub fn unwrap_event(v: &Value) -> &Value;                    // envelope {directory,payload} or plain
-pub fn session_of(event: &Value) -> Option<&str>;            // properties.sessionID | part.sessionID | info.sessionID
-pub fn is_connected(event: &Value) -> bool;                  // type == "server.connected"
-pub fn split_model(id: &str) -> Result<(String, String), String>;   // first '/' only, both sides non-empty
-pub fn build_models(providers: &Value, config: &Value) -> Value;    // AC 19; array of model objects, one isDefault
-pub fn parse_cache(bytes: &[u8]) -> Option<Value>;           // None for bad JSON, non-array, empty array
-pub fn delivered(messages: &Value, text: &str, sent_at_ms: u64) -> bool;   // retry safety after a prompt_async timeout
+pub fn unwrap_event(v: &Value) -> (&Value, Option<&str>);    // event and the envelope directory, if any
+pub fn session_of(event: &Value) -> Option<&str>;
+pub fn is_connected(event: &Value) -> bool;
+pub fn split_model(id: &str) -> Result<(String, String), String>;
+pub fn build_models(providers: &Value, config: &Value) -> Value;
+pub fn parse_cache(bytes: &[u8]) -> Option<Value>;
+pub fn delivered(messages: &Value, text: &str, sent_at_ms: u64) -> bool;
 pub fn tool_detail(tool: &str, input: &Value, output: Option<&str>) -> Value;
+pub fn permission_verdict(permission: &str, patterns: &[String], command: Option<&str>, bypass: bool, state_dir: &str) -> Verdict;   // Ask | Allow | Reject(reason)
 ```
+
+`Tracker` bounds, per turn: part progress at most 512 entries, tool status 256, steps seen 256, stash 64 messages with 32 parts each; past a bound the oldest entry is dropped and logged once at debug. All maps die with the turn. Delta text: the new suffix is taken with `text.get(emitted..)` after `text.starts_with(&previous)`; model text is never sliced by byte index. If the new text does not start with the previous text (the model rewrote it) or `get` returns `None` (not a char boundary), the part resets and emits nothing for that update. Tests use CJK, emoji and mutated text.
+
+`permission_verdict` is where lead decision 3 lives: `external_directory` and `doom_loop` give `Reject` even in bypass; any pattern or command that matches `guard::names_secret_path` or `guard::reads_secret_env` gives `Reject` even in bypass (these two functions become `pub(crate)`); bypass otherwise gives `Allow` (reply `once`); other modes give `Ask`.
 
 ### 3.3 `opencode.rs`
 
 ```rust
 #[derive(Clone)] pub struct OpenCode { inner: Arc<Inner> }
-
 impl OpenCode {
-    pub fn new(cfg: Config, events: EventTx) -> OpenCode;          // loads disk model cache
+    pub fn new(cfg: Config, events: EventTx) -> OpenCode;          // loads the disk cache; sweeps a stale pid file
     pub fn is_running(&self) -> bool;
-    pub async fn run_turn(&self, spec: AgentSpec, text: String) -> Result<(), String>;   // returns once the prompt is accepted
-    pub async fn interrupt(&self, agent_id: &str);                  // AC 32, 33
-    pub fn abandon(&self, agent_id: &str);                          // drop routing, abort in background
-    pub fn forget(&self, agent_id: &str);
-    pub async fn list_models(&self) -> Result<Value, String>;       // cache first, else start and fetch (only called when allowed)
+    pub fn is_stopping(&self) -> bool;                              // SIGTERM sent, group not yet confirmed gone
+    pub async fn run_turn(&self, spec: AgentSpec, text: String) -> Result<(), String>;
+    pub async fn interrupt(&self, agent_id: &str);
+    pub fn abandon(&self, agent_id: &str);                          // retry parking, release_runtime, provider switch
+    pub fn forget(&self, agent_id: &str);                           // removes routing, turn, pending permissions; called by abandon and when a turn ends
+    pub async fn list_models(&self) -> Result<Value, String>;
     pub fn cached_models(&self) -> Option<Value>;
     pub fn clear_models(&self);
     pub async fn warm_up(&self) -> Result<(), String>;
     pub fn reap(&self);
     pub fn debug_status(&self) -> Value;
+    pub fn rss_mb(&self) -> u64;                                    // server plus descendants, for capacity observe()
     pub fn shutdown(&self);
     pub fn set_allowed(&self, allowed: bool);
 }
 
 // Pure helpers, unit tested:
-fn pick_port(fixed: Option<u16>) -> Result<u16, String>;            // fixed: pre-bind check, message names port and PASEO_OPENCODE_PORT
-fn is_port_in_use(stderr: &str) -> bool;                            // EADDRINUSE | "address already in use" | "in use"
-fn is_ready_line(line: &str) -> bool;                               // contains "listening on"
+fn pick_port(fixed: Option<u16>) -> Result<u16, String>;
+fn is_port_in_use(stderr: &str) -> bool;
+fn is_ready_line(line: &str) -> bool;
 async fn wait_ready(rx: oneshot::Receiver<()>, limit: Duration) -> Result<(), ReadyError>;
-fn push_tail(tail: &mut String, line: &str);                        // ring of 2 KiB, trims at a char boundary
-fn missing_binary_message(bin: &str) -> String;                     // AC 4
-fn backoff(attempt: u32) -> Duration;                               // 1,2,4,8,10,10... seconds
-fn should_reap(keep_warm: bool, idle: Duration, since_activity: Duration, busy: bool) -> bool;   // AC 14
-fn child_env_strip(vars: impl Iterator<Item = String>) -> Vec<String>;   // delegates to mcp::opencode_env_strip
+fn push_tail(tail: &mut String, line: &str);                        // 2 KiB ring, char boundary
+fn redact(text: &str, secrets: &[&str]) -> String;                  // password, bearer values
+fn missing_binary_message(bin: &str) -> String;
+fn backoff(attempt: u32) -> Duration;
+fn should_reap(keep_warm: bool, idle: Duration, since_activity: Duration, busy: bool) -> bool;
+fn kill_group(pgid: i32) -> impl Future<Output = ()>;               // SIGTERM, up to 3 s, SIGKILL
+fn is_opencode_serve(cmdline: &[u8]) -> bool;                       // for the startup sweep
+fn prompt_body(...) -> Value;
 ```
 
-Adapter state (`State`): `proc: Option<Proc{client, kill, generation, pid, port}>`, `generation`, `stream_live`, `session_agent: HashMap<session, agent>`, `turns: HashMap<agent, Turn{tracker, session, aborting, started_emitted, pending_permissions, gap}>`, `known_sessions` (verified this generation), `models`, `last_activity`, `blocked`, `stderr_tail`, `abort_retry: HashSet<agent>`.
+State (`State`): `proc: Option<Proc{client, pgid, pid, port, generation, started_at, kill}>`, `generation`, `stream: {connected, last_event, reconnects, path}`, `session_agent`, `turns: HashMap<agent, Turn>`, `known_sessions`, `models` (+ fetched-at), `last_activity`, `blocked`, `stderr_tail`, `abort_retry`, `restarts`, `port_race_retries`, `last_exit`, `version`, `password`.
+
+`debug_status` fields (lead decision 9): `running`, `pid`, `generation`, `port` and `portSource` (`fixed` or `picked`), `version` (from `opencode --version`, run once at the first spawn, 5 s timeout, cached), `sse {connected, lastEventSecs, reconnects, path}`, `startedAt`, `lastExit` (clipped, redacted tail), `restarts`, `portRaceRetries`, `modelCache {ageSecs, count}`, `binaryAvailable`, `activeTurns`, `idleSecs`. `lastEventSecs` is `null` when unknown. Nothing in it can hold the password or a bearer value (invariant 9). `daemon_status` adds a stall warning when `lastEventSecs` is above `PASEO_STALL_SECS` while turns are active.
 
 Turn flow in `run_turn`:
-1. `ensure_started` (below). 2. Resolve the model (`split_model`; check against the in-memory list; on a miss refetch the list once; empty list gives the `opencode auth login` message, AC 21; unknown id gives AC 22 text). No model on the agent means the list's default. 3. Session: none stored gives `POST /session`, emit `SessionStarted` (AC 25); stored gives `GET /session/{id}` once per generation, 404 gives "OpenCode session {id} was not found" and no new session (AC 26). 4. Insert the `Turn` and the session route before sending. 5. `POST /session/{id}/prompt_async` with `{agent, model:{providerID,modelID}, system?, parts:[{type:"text",text}]}`. `agent` is `build` for `build` and `bypassPermissions`, `plan` for `plan`. `system` is omitted when the prompt is empty (AC 27). If the text carries image paths (`uploads::image_paths`), append one line saying images are not supported and emit a warning notification item. 6. On a transport timeout, check `GET /session/{id}/message` with `delivered()` before any resend. 7. On error, remove the turn and return `Err`; the manager turns that into `TurnFailed`.
+1. `ensure_started` (below).
+2. Validate the agent's `cwd` with `valid_cwd`; validate any stored session id with `valid_id`.
+3. Resolve the model (`split_model`; check the in-memory list; on a miss refetch once; an empty list gives the `opencode auth login` message, AC 21; an unknown id gives the AC 22 text).
+4. Session: none stored gives `POST /session`, validate the returned id with `valid_id`, emit `SessionStarted` (AC 25). Stored gives `GET /session/{id}` once per generation: 404 gives "OpenCode session {id} was not found" and no new session (AC 26); a `directory` that differs from the agent's `cwd` (compared canonicalised) fails the turn with a message naming both.
+5. Insert the `Turn` and the session route before sending.
+6. `POST /session/{id}/prompt_async` with `{agent, model:{providerID,modelID}, system?, parts:[{type:"text",text}]}`. `system` is omitted when empty (AC 27). If `uploads::image_paths(&text)` is non-empty, append one line saying images are not supported and emit a warning notification item.
+7. On a transport timeout, `GET /session/{id}/message` and `delivered()` before any resend.
+8. On any error remove the turn (call `forget`) and return `Err`.
 
-`ensure_started` under `start_lock`: running and stream live returns Ok. `blocked` returns Err. `binary_available(bin)` false returns the AC 4 message. Create `cfg.home/opencode-cwd`. Up to 3 attempts (D7): `pick_port`, random password (`util::new_id()` twice), spawn `opencode serve --hostname 127.0.0.1 --port N` with `current_dir(neutral)`, `stdin(null)`, piped stdout and stderr, `kill_on_drop(true)`, `super::deprioritize` (AC 13), a second `pre_exec` for `PR_SET_PDEATHSIG` (D8, Linux), env minus `child_env_strip(std::env::vars())`, plus `OPENCODE_SERVER_PASSWORD` and `OPENCODE_CONFIG_CONTENT` (only when `mcp::opencode_config` is `Some`). `wait_ready` 30 s. On an exit before ready with an in-use signature, retry on a new port; any other failure kills the child and returns the clipped stderr tail (AC 11). Then spawn the SSE task and wait for `server.connected` (AC 12) for up to 30 s, then fetch the model list into the cache. Never log the environment, the password or the config content; the start log line carries pid, port and generation only (AC 47).
+`ensure_started` under `start_lock`: running with a live stream returns Ok; `blocked` returns Err; missing binary returns the AC 4 message. Create the neutral directory (D17). Up to 3 attempts (D7): `pick_port`; generate the password; spawn `opencode serve --hostname 127.0.0.1 --port N` with `current_dir(neutral)`, `process_group(0)`, `stdin(null)`, piped stdout and stderr, `kill_on_drop(true)`, `deprioritize`, a second `pre_exec` with `PR_SET_PDEATHSIG` (Linux), and `env_clear()` followed by `mcp::opencode_env(std::env::vars())` plus the three OpenCode variables (L4). Write the pid file. Two reader tasks keep draining stdout and stderr for the life of the child (not only until the ready line), pushing into the 2 KiB tail ring; the stdout reader sets the ready signal on the first line containing "listening on". `wait_ready` 30 s. An exit before ready with an in-use signature retries on a new port; any other failure kills the group and returns the redacted, clipped stderr tail (AC 11). Only after the ready line, with the child still alive, build the `Client` (this is the first time the password is used). Then the SSE task, then wait for `server.connected` up to 30 s (AC 12), then fetch the model list into the cache.
 
-SSE task: `open_events("/global/event")`, fall back to `/event` on 404. Read until the stream ends. While the stream is down, reconnect with `backoff`. After a reconnect, for each active turn, `GET /session/status`: idle or absent means `apply_messages` then finish; busy means `apply_messages` and carry on. A stream that stays down 60 s fails every active turn with "lost the connection to the OpenCode server" and kills the child so the next turn starts a fresh one. Events after a turn ended find no turn and are dropped.
+Stopping: `kill_group` sends SIGTERM to the group, waits up to 3 s for the group to disappear (`killpg(pgid, 0)` returns ESRCH), then SIGKILL, and runs again after `child.wait()` returns so grandchildren that outlived the leader are killed. When the group is gone the adapter removes the pid file and sends `ProviderEvent::CliStopped { cli: "opencode" }`. `reap`, `abandon` (when it was the last turn and the manager asked for release), `shutdown` and `hand_machine_to` all call it. `forget` is called by `abandon`, by the adapter when a turn reaches its terminal event, by `on_exit` for every active agent, and by `run_turn` on a failed start.
 
-`on_exit(generation)`: clear `proc`, `known_sessions`, `pending permissions`; for every active turn send `TurnFailed("OpenCode server exited" + stderr tail clipped to 2 KiB)`.
+SSE task: `open_events("/global/event")`, fall back to `/event` on 404. Each event goes through `unwrap_event`; if the envelope carries a `directory` it must equal the directory of the agent that owns the session (canonicalised), otherwise the event is dropped and counted. Events for a session not in `session_agent` are ignored: no prompt, no auto-reply, no usage. Reconnect with `backoff`. After a reconnect, for each active turn `GET /session/status`: idle or absent means `apply_messages` then finish; busy means `apply_messages` and carry on. A stream down for 60 s fails every active turn with "lost the connection to the OpenCode server" and kills the group.
 
-Permission task per request: `rx.await`; if the request id is no longer in the turn's pending set (cancel, exit, abandon cleared it), return without a POST. Otherwise `allow` posts `once`, anything else posts `reject`. A dropped sender (manager cleared the prompt) posts `reject` best effort.
+`on_exit(generation)`: clear `proc`, `known_sessions`, pending permission sets; send `TurnFailed("OpenCode server exited" + redacted stderr tail)` for every active turn; record `lastExit`.
 
-Abort: `interrupt` finds the turn, ignores a second call (`aborting` already set), sets `aborting`, `POST /session/{id}/abort` with 5 s. Success: the next `Idle` or `Aborted` step emits `TurnCanceled`, with a 10 s fallback timer that emits it anyway. Failure: emit `TurnCanceled` at once and add the agent to `abort_retry`; the next `run_turn` for it posts one abort first and ignores the result.
+Permission task per request: validate the request id with `valid_id` (invalid: reject path skipped, log, ignore); check that the id was raised by this agent's turn; `permission_verdict` decides. `Ask` sends the `Permission` event and waits on `rx`; if the id is no longer in the pending set when the answer arrives, nothing is posted. Allow posts `once`, anything else `reject`; a dropped sender posts `reject` best effort. `Reply` posts at once. Bypass applies only to a session whose `Turn` is live and was started in bypass mode.
 
+Abort: `interrupt` finds the turn, ignores a second call, sets `aborting`, `POST /session/{id}/abort` with 5 s. Success: the next `Idle` or `Aborted` step emits `TurnCanceled`, with a 10 s fallback. Failure: emit `TurnCanceled` at once and add the agent to `abort_retry`; the next `run_turn` posts one abort first. An abort also ends any pending permission of that turn (the pending set is cleared first).
 ## 4. The three-way CLI change
 
 Rule: `cli_of` and `cli_label` become three-way `match`es over `&'static str`. Every `if cli == "codex" { .. } else { claude }` becomes a `match`. A new helper `hand_machine_to(cli)` replaces the two separate "stop the other CLI" blocks. A pure `may_start(active, cli)` replaces `codex_may_start`'s inline test.
@@ -217,7 +269,7 @@ Rule: `cli_of` and `cli_label` become three-way `match`es over `&'static str`. E
 | 191 | New field `opencode_warm_at: Option<Instant>`. |
 | 272-273 | `OpenCode::new(cfg.clone(), events_tx.clone())`; `auto` list adds `cfg.opencode_max_active`. |
 | 278 | Struct literal gains `opencode`, `opencode_warm_at: None`. |
-| 357 | `shutdown`: also `self.opencode.shutdown()`. |
+| 357 | `shutdown`: also `self.opencode.shutdown()`, and give the group kill up to 3 s before the daemon exits. |
 | 363 | `housekeeping`: also `self.opencode.reap()`. |
 | 395-416 | `keep_warm` startup: replace `if cli == "claude" { codex.set_allowed(false); codex.shutdown() }` with `self.hand_machine_to(cli)`. The adoption block at 412-416 also adopts a running OpenCode: `else if self.opencode.is_running() { Some("opencode") }`. |
 | 418-428 | New `Some("opencode")` arm: `cfg.opencode_keep_warm && !self.strained() && !self.opencode.is_running() && due(self.opencode_warm_at) && binary_available(&cfg.opencode_bin)` then `tokio::spawn(opencode.warm_up())`, warning on failure. Line 431: the Claude warm-up condition adds `&& !self.opencode.is_running()`. |
@@ -226,14 +278,16 @@ Rule: `cli_of` and `cli_label` become three-way `match`es over `&'static str`. E
 | 781-787 (`slots`) | `match cli { "codex" => cfg.codex_max_active, "opencode" => cfg.opencode_max_active, _ => cfg.claude_max_live }`. |
 | 863-867 | `codex_may_start` returns `may_start(self.active_cli, "codex")`; add `opencode_may_start` the same way. Pure `fn may_start(active: Option<&str>, cli: &str) -> bool`: for `"codex"` it is `!matches!(active, Some("claude") \| Some("opencode"))` (the old test `!= Some("claude")` would let Codex listing start while OpenCode is active); for `"opencode"` it is `active == Some("opencode")` (D4). |
 | 870-888 | `switch_cli`: first line becomes `self.hand_machine_to(cli)`; add `self.opencode_warm_at = None`. |
-| new, after `switch_cli` | `fn hand_machine_to(&mut self, cli: &'static str)`: `if cli != "claude" { self.claude.shutdown(); }`; `self.codex.set_allowed(cli == "codex"); if cli != "codex" { self.codex.shutdown(); }`; `self.opencode.set_allowed(cli == "opencode"); if cli != "opencode" { self.opencode.shutdown(); }`. Block first, then stop, so an in-flight warm-up cannot restart a CLI. |
+| new, after `switch_cli` | `fn hand_machine_to(&mut self, cli: &'static str)`: `if cli != "claude" { self.claude.shutdown(); }`; `self.codex.set_allowed(cli == "codex"); if cli != "codex" { self.codex.shutdown(); }`; `self.opencode.set_allowed(cli == "opencode"); if cli != "opencode" { self.opencode.shutdown(); }`. Block first, then stop. `shutdown()` on OpenCode starts the group kill (L5). In `pump`, right after `hand_machine_to(cli)`, `if cli != "opencode" && self.opencode.is_stopping() { break; }`: the next CLI does not start until the old process group is gone. |
+| `handle_event` (~1470) | New arm `ProviderEvent::CliStopped { .. } => self.pump()`. `other_event_agent` (88-103) gets `CliStopped { .. } => None`. Without the wake, the queued turn would wait for the next 2 s housekeeping tick. |
+| `update_capacity` (~798) | `peak_mb` passed to `capacity.update` becomes `self.claude.peak_rss_mb().max(self.opencode.rss_mb())` while OpenCode is the active CLI, so a heavy server lowers `auto` capacity (L9). `slots("opencode")` on `auto` uses `capacity.limit()`, which was sized from Claude's figure and may under-allow; accepted, not changed (L10). |
 | new, after `run_codex` (890-902) | `fn run_opencode(&mut self, spec, text)`: same shape as `run_codex` without the compact branch. |
 | 983 | `if self.cfg.resume_after_limit && provider_of(agent) != Some("opencode")`: waiting out limits is a non-goal for OpenCode. |
 | 1383 | `park_turn`: `match provider { "codex" => codex.abandon, "opencode" => opencode.abandon, _ => claude.stop }`. |
 | 1448-1458 | `cancel`: replace `is_codex` with a match; OpenCode spawns `opencode.interrupt(&id)` like Codex. |
 | 1677 | `switch_provider` models: `match provider { "codex" => codex.cached_models(), "opencode" => opencode.cached_models(), _ => Some(claude_models()) }`. |
 | 1702, 1724 | Add `self.opencode.abandon(agent_id)` beside `self.codex.abandon(agent_id)`. |
-| 1790-1793 | `retryable_error` PERMANENT list: add `"auth login"`, `"pick another model"`, `"paseo_opencode_port"` (array length 12 to 15). Without them, "no provider connected" and "unknown model" are retried three times. |
+| 1790-1793 | `retryable_error` PERMANENT list: add `"pick another model"` and `"paseo_opencode_port"` (array length 12 to 14). The "no provider connected" message already contains `not connected`, which is permanent, so `"auth login"` is not added. Without these, an unknown model and a busy fixed port are retried three times. Add `"not connected"` too (length 15). |
 | 1875-1878, 1937-1941 | Tests: add the new `equivalent_mode` rows; `cli_of("opencode") == "opencode"`; `cli_label("opencode") == "OpenCode"`; new `may_start` table test. |
 
 ### 4.2 Other files
@@ -251,13 +305,14 @@ Rule: `cli_of` and `cli_label` become three-way `match`es over `&'static str`. E
 | `rpc_ext.rs:370` | `runtime_status` gains `"opencode": { "serverRunning", "maxActive", "maxActiveMode", "keepWarm" }`. |
 | `rpc_ext.rs:384`, `:446` | `daemon_status` providers list and the diagnostics line for OpenCode. |
 | `rpc_ext.rs:597` | `USAGE_SOURCES: [(&str,&str); 3]` adds `("opencode", "OpenCode")`. |
-| `mcp_server.rs:149, 424, 496, 649` | Tool text, `"opencode": self.opencode.debug_status()`, config echo (bin, maxActive, keepWarm, idleSecs, port), and `enrich` on it. |
+| `mcp_server.rs:31, 149` | `INSTRUCTIONS` and the `agent_processes` tool description mention the OpenCode server next to the Claude and Codex processes. Tool names do not change. |
+| `mcp_server.rs:424, 496, 590-650` | `debug_processes` gains `"opencode": self.opencode.debug_status()`; the config echo gains `opencode {bin, maxActive, keepWarm, idleSecs, port}` (no password, no key); `add_proc_info` enriches `opencode` with `descendants`, `rssMb`, `threads` and `fds` (count of `/proc/<pid>/fd`). `daemon_status` adds the stall warning from section 3.3. |
 | `mcp_server.rs:372` | `"waitingForClaudeSlot": r.provider == "claude" && ...` (was `!= "codex"`, which would be wrong for OpenCode). |
 | `schedules.rs:177` | Error text. |
 
 ## 5. Event mapping
 
-OpenCode events arrive as `{"type": ..., "properties": {...}}`, possibly inside the `/global/event` envelope. `Tracker` ignores any event whose session is not its own. Part state is keyed by part id and kept for the turn only.
+OpenCode events arrive as `{"type": ..., "properties": {...}}`, possibly inside the `/global/event` envelope. `Tracker` ignores any event whose session is not its own. Part state is keyed by part id and kept for the turn only. The reader also takes the `{directory, payload}` envelope; an envelope directory that differs from the owning agent's `cwd` drops the event.
 
 | OpenCode event | Condition | Result |
 |---|---|---|
@@ -271,15 +326,18 @@ OpenCode events arrive as `{"type": ..., "properties": {...}}`, possibly inside 
 | `session.error` | session matches, otherwise | `Step::Failed(text)`. Text is `error.data.message`, else `error.message`, else `error.name`, unchanged (AC 34). No `TurnCompleted` follows. No session id: logged at debug, ignored. |
 | `message.updated` | `info.role == "assistant"` | record role and `providerID/modelID` for the message; flush stashed parts |
 | `message.updated` | `info.role == "user"` | record role; drop stashed parts |
-| `message.part.updated` type `text`, assistant message, not `synthetic`/`ignored` | | `Timeline {type:"assistant_message", text: new suffix}` where the suffix is the text beyond what was already emitted for that part id. Exactly two keys, so `buffer_chunk` merges it (AC 28). A text that got shorter resets and emits nothing. |
+| `message.part.updated` type `text`, assistant message, not `synthetic`/`ignored` | | `Timeline {type:"assistant_message", text: new suffix}` where the suffix is the text beyond what was already emitted for that part id, taken with `text.get(n..)` after `starts_with(previous)`, never by byte slicing. Exactly two keys, so `buffer_chunk` merges it (AC 28). A text that got shorter resets and emits nothing. |
 | `message.part.updated` type `text`, message role unknown | | stashed (cap 64 messages), flushed or dropped when the role arrives |
 | `message.part.delta` field `text` | part known | same suffix logic: the delta advances the emitted length, so the final `updated` carrying the full text adds nothing |
 | `message.part.updated` type `reasoning` | | `Timeline {type:"reasoning", text: new suffix}` (AC 29) |
 | `message.part.updated` type `tool` | status or input changed since last seen | `Timeline` = `tools::tool_call(callID, tool, tool_detail(..), status, error)`. `pending` and `running` map to `running`, `completed` to `completed`, `error` to `failed` with `state.error` (AC 29, AC 37). |
-| `message.part.updated` type `step-finish` | part id not seen | `Spend(Sample::Step{ model, counters })`: `input = tokens.input`, `cached = tokens.cache.read`, `cache_write = tokens.cache.write`, `output = tokens.output + tokens.reasoning`, `cost = cost`. Missing numbers are 0 (AC 41). Model is the message's `providerID/modelID`, else the turn's resolved model. A repeat of the same part id books nothing (AC 40). Cost 0 stays 0 (AC 42). |
+| `message.part.updated` type `step-finish` | part id not seen | `Spend(Sample::Step{ model, counters })`: `input = tokens.input`, `cached = tokens.cache.read`, `cache_write = tokens.cache.write`, `output = tokens.output + tokens.reasoning`, `cost = cost`. Missing numbers are 0 (AC 41). Model is the message's `providerID/modelID`, else the turn's resolved model. A repeat of the same part id books nothing (AC 40). Cost 0 stays 0 (AC 42). If `cost` is absent the tokens are also counted in `counters.unpriced`, so the Usage card can say "no cost reported" (a reported `0` is not unpriced). |
 | `message.part.updated` types `step-start`, `file`, `snapshot`, `patch`, `agent`, `compaction`, `retry` | | ignored |
-| `permission.asked` | bypass turn | `Step::AutoAllow` (AC 24) |
-| `permission.asked` | other turn | `Step::Permission(Ask)`. Request JSON follows `codex.rs:182`: `{id:"perm-<id>", provider:"opencode", name: permission, kind:"tool", title, description, input:{permission, patterns, metadata}, detail}`. For `bash`, `detail` is `{type:"shell", command, cwd}`; otherwise `{type:"plain_text", label, text: patterns joined}`. |
+| `permission.asked` | request id fails `valid_id`, or session not in `session_agent` | ignored, logged at debug; no reply of any kind |
+| `permission.asked` | `permission` is `external_directory` or `doom_loop` | `Step::Reply{reject}` in every mode (L3) |
+| `permission.asked` | any pattern or the command matches `names_secret_path` or `reads_secret_env` | `Step::Reply{reject}` in every mode, bypass included (L3) |
+| `permission.asked` | bypass turn, otherwise | `Step::Reply{once}`, no prompt (AC 24); only for a session whose live turn started in bypass |
+| `permission.asked` | other turn | `Step::Permission(Ask)`. Request JSON follows the shape at `codex_events.rs:186` and `:234`: `{id:"perm-<id>", provider:"opencode", name: permission, kind:"tool", title, description, input:{permission, patterns, metadata}, detail}`. For `bash`, `detail` is `{type:"shell", command, cwd}`; otherwise `{type:"plain_text", label, text: patterns joined}`. |
 | `permission.replied` | | ignored |
 
 `tool_detail` maps OpenCode tool names to the existing detail shapes: `bash` to `shell`, `read` to `read`, `edit` to `edit` (clipped old and new strings), `write` to `write`, `grep` and `glob` to `search`, `webfetch` to `fetch`, `task` to `sub_agent`, anything else to `unknown`. Output is clipped by `tools::clip` (16 KiB).
@@ -307,130 +365,165 @@ Every call except the SSE read has a 30 s timeout. Every call for an agent carri
 
 `{ "provider": "opencode", "id": "providerID/modelID", "label": "<Provider name> / <Model name>", "description": "<Provider name>", "isDefault": bool }`, sorted by label. Exactly one `isDefault`: the entry equal to `/config`'s `model` if present in the list, else the first. Included: models of providers in `connected` or with `source == "api"` (AC 19, literal reading; see section 12 item 2). No `thinkingOptions`. The cache is written only for a non-empty list; a file that fails `parse_cache` is ignored and rebuilt (AC 20).
 
-### 6.3 Child process environment
+### 6.3 Child process environment and injected config (L2, L3, L4)
 
-Removed: every variable starting with `PASEO_` or `FEIYI_` or `CLAUDE_CODE_`, plus `CODEX_API_KEY` (`mcp::opencode_env_strip`). `GH_TOKEN` stays. `ANTHROPIC_API_KEY`, `OPENAI_API_KEY` and similar provider keys stay, because OpenCode may use them as its own provider credentials. Added: `OPENCODE_SERVER_PASSWORD`, and `OPENCODE_CONFIG_CONTENT` when at least one server is configured:
+Variables: `env_clear()`, then the allowlist from L4 (`PATH`, `HOME`, `LANG`, `LC_*`, `TERM`, `TMPDIR`, `XDG_*`, `USER`, `SHELL`, proxy and CA variables, `GH_TOKEN`), then `OPENCODE_SERVER_PASSWORD`, `OPENCODE_CONFIG_CONTENT`, `OPENCODE_DISABLE_AUTOUPDATE=1`. A new variable on the daemon is not passed until someone adds it to the allowlist. The e2e env dump must equal the allowlist subset of the daemon's own variables plus those three.
+
+Key file: when `PASEO_ZILONG_API_KEY` is set, `mcp::write_opencode_key_file` writes the key (and nothing else, no newline) to `PASEO_LITE_HOME/opencode-zilong.key` with mode 0600 through `util::write_atomic(.., true)`. The file is rewritten at each start, removed when no key is set.
+
+`OPENCODE_CONFIG_CONTENT` is always set:
 
 ```json
-{ "mcp": {
-    "zilong-router": { "type": "remote", "url": "<PASEO_ZILONG_MCP_URL>", "headers": { "Authorization": "Bearer <key>" } },
-    "feiyi":         { "type": "remote", "url": "<debug url>",             "headers": { "Authorization": "Bearer <token>" } } } }
+{ "permission": { "bash": "ask", "edit": "ask", "write": "ask", "webfetch": "ask" },
+  "agent": { "plan": { "permission": { "edit": "deny", "write": "deny", "bash": "ask" } } },
+  "mcp": { "zilong-router": { "type": "remote", "url": "<PASEO_ZILONG_MCP_URL>", "headers": { "Authorization": "Bearer {file:/abs/path/opencode-zilong.key}" } } } }
 ```
 
-`headers` is omitted for zilong-router when no key is set. The `feiyi` entry is omitted when `PASEO_DEBUG_MCP` is off. With neither, the variable is not set (AC 45).
+The `mcp` object is empty (`{}`) when `PASEO_ZILONG_MCP_URL` is unset, and `headers` is omitted when no key is set. The `feiyi` debug MCP server is never included (L2). Nothing in the string is secret: the key is a file reference. The `permission` keys and the plan agent's block follow OpenCode's documented schema from memory and are unverified (section 12). If the real binary rejects `{file:}` in a header value, the adapter drops the `zilong-router` entry, logs one line ("zilong-router not injected for OpenCode: this version does not read {file:}"), and does not fall back to a variable. How the adapter detects that (a startup `GET /config` response lacking the entry, or a `session.error`) is for the engineer to choose after the real-binary test; until then it logs nothing and injects.
 
 ### 6.4 Ledger
 
-`Sample::Step { model, counters }` books under provider `opencode` and the model label `providerID/modelID`. The Usage screen already makes one card per model from `Ledger::model_reports("opencode", "OpenCode")`.
-
+`Sample::Step { model, counters }` books under provider `opencode` and the model label `providerID/modelID`. `Counters.unpriced` carries tokens booked without a reported cost. The Usage screen already makes one card per model from `Ledger::model_reports("opencode", "OpenCode")`; a model with `unpriced > 0` and cost 0 gets the detail row "Cost: no cost reported". README notes that the per-chat `totalCostUsd` is not shown for OpenCode chats (no `Usage` event feeds it).
 ## 7. Ordered steps and engineer briefs
 
-Each step leaves the tree compiling. Unused-code warnings are expected until step 6 wires the adapter in (the crate is a binary; CI does not use `-D warnings`). Nobody runs cargo locally; write the unit tests with the code and let CI run them. Rust style: match the surrounding code (one-line closures, `crate::log!` and `crate::warn!`, no narrating comments).
+Each step leaves the tree compiling. Unused-code warnings are expected until step 7 wires the adapter in (the crate is a binary; CI does not use `-D warnings`). Nobody runs cargo; write the unit tests with the code and let CI run them. Match the surrounding Rust style: one-line closures, `crate::log!` and `crate::warn!`, no narrating comments. Property-style tests are deterministic loops with a xorshift generator; no new dev-dependency.
 
-Parallelism: step 1 first. Steps 2, 3 and 4 run in parallel after it. Step 5 needs 1 to 4. Step 6 needs 5. Step 7 needs 6. Step 8 needs 7. Step 9 can start once step 6 is merged.
+Parallelism: step 1 first. Steps 2, 4 and 5 run in parallel after it. Step 3 needs 2. Step 6 needs 1 to 5. Step 7 needs 6. Step 8 needs 7. Step 9 needs 8. Step 10 can start once step 7 is merged.
 
-### Step 1: configuration
+### Step 1: configuration and the new event variant
 
-Goal: five settings and help text.
-Files: `src/config.rs`, `src/main.rs`, `Cargo.toml` (description only).
-Do: add the five fields and `parse_port` (section 2). Defaults: `opencode`, 300 s, auto, true, none. Warn once on an unusable port value.
-Acceptance (AC 3, AC 5): `Config::load(&[])` with the variables unset gives bin `opencode`, keep-warm true, idle 300 s, max-active `Mode::Auto`, port `None`. `parse_port` unit test: `Some("8123")` is `Some(8123)`; `"0"`, `"70000"`, `"abc"`, `""` and `None` are `None`.
-Constraints: use the existing `env`, `env_bool`, `env_secs` helpers. No new dependency.
+Goal: five settings, help text, and `ProviderEvent::CliStopped { cli: &'static str }` with its two manager arms (`other_event_agent` returns `None`; `handle_event` calls `self.pump()`).
+Files: `src/config.rs`, `src/main.rs`, `src/providers/mod.rs`, `src/manager.rs`, `Cargo.toml` (description only).
+Acceptance (AC 3, AC 5): with the variables unset, `Config::load(&[])` gives bin `opencode`, keep-warm true, idle 300 s, max-active `Mode::Auto`, port `None`. `parse_port`: `Some("8123")` is `Some(8123)`; `"0"`, `"70000"`, `"abc"`, `""`, `None` give `None` (and a warning for the unusable ones). The existing tests compile.
+Constraints: use `env`, `env_bool`, `env_secs`. No new dependency.
 
-### Step 2: HTTP and SSE client (parallel with 3 and 4)
+### Step 2: shared `http1.rs` and the `push.rs` switch (parallel with 4 and 5)
 
-Goal: `src/providers/opencode_http.rs` with the interface in 3.1, and `pub mod opencode_http;` in `providers/mod.rs`.
+Goal: `src/http1.rs` per section 3.1 with all hardening; `push.rs` uses it.
 Acceptance:
-- `percent_encode("/tmp/café 日本 😀 a#b&c")` contains only ASCII, no space, `#`, `&`, CR or LF, and decoding gives the input back (directory edge case).
-- `ChunkDecoder` and `SseParser` give identical output for every split point of the same bytes (test with a loop over all split points and a xorshift generator, no new dev-dependency). A split inside a multi-byte UTF-8 character in an SSE payload leaves it intact.
-- `SseParser`: `data:` lines of one event join with `\n`; `:` comments, `event:` and `id:` lines are ignored; CRLF and LF both work; an event over 8 MiB is dropped and parsing continues.
-- `request` against a loopback `TcpListener` test server (`#[tokio::test]`): sends `Host`, `Authorization: Basic`, `Content-Length`, `Connection: close`; the server sees the encoded `directory` query and `x-opencode-directory` header; handles `Content-Length`, chunked and read-to-EOF bodies; times out on a server that never answers; refuses a body over 16 MiB.
-- `open_events` returns `Err("HTTP 404")` on a 404 and yields events from a chunked stream; EOF gives `Ok(None)`.
-Constraints: no `Command`, no panic on malformed input (return `Err`), never put a value from outside into the request line or a header unencoded, no logging of headers.
+- The tests at `push.rs:244-289` pass unchanged, including the cut-off chunk (kept with `Truncation::KeepWhole`), the `;ext=1` extension, `Chunked` in mixed case, a 204 with no body.
+- New tests: head over 64 KiB is an error; status line `HTTP/1.1 20` and `FOO 200` are errors; a bare LF inside the head is an error; a NUL in the head is an error; `Content-Length` plus `Transfer-Encoding` is an error; two `Content-Length` headers are an error; `Content-Length: abc` is an error; chunk size `ffffffffffffffffff` (17 digits) is an error; chunk size larger than the remaining cap is an error; `Truncation::Error` turns a cut-off chunk into an error; `exchange` against a loopback `TcpListener` stops reading at the cap and returns an error instead of buffering a 20 MiB body, and times out on a silent server.
+- `build_request` rejects `\r`, `\n` and NUL in method, path and each header name and value, and writes `Host: 127.0.0.1:<port>` and `Connection: close`.
+Constraints: no new dependency; no behaviour change for push except the hardening that its tests allow. Decoding to text is lossy and happens in the caller.
 
-### Step 3: event mapping and ledger variant (parallel with 2 and 4)
+### Step 3: `opencode_http.rs` (needs step 2)
 
-Goal: `src/providers/opencode_events.rs` per 3.2 and section 5; `Sample::Step` and its branch in `Ledger::record`; `pub mod opencode_events;`.
-Acceptance: one unit test per row of the section 5 table, plus:
-- AC 28: updates `"He"`, `"Hello"`, then delta `" wor"` and final `"Hello wor"` emit `He`, `llo`, ` wor` and nothing at the end; the concatenation equals the final text.
-- User-role text never becomes `assistant_message`; a part that arrives before its message's role is stashed and then flushed or dropped.
-- AC 29: a tool part `running` then `completed` gives two `tool_call` items with the same `callId`; `error` gives `failed` with the message.
-- AC 30: `busy` then `idle` gives `Busy` once and `Idle` once; `idle` before any busy gives nothing; a second `busy` gives nothing.
-- AC 31: events with another `sessionID` give no steps.
-- AC 34: `session.error` gives `Failed(text)` with the text unchanged; `MessageAbortedError` gives `Aborted`.
-- AC 36: `permission.asked` gives `Permission` with tool name and arguments; a bypass tracker gives `AutoAllow`.
-- AC 39 to 42 on `Ledger::record` and `Tracker`: two distinct `step-finish` parts add; the same part id twice counts once; a missing `tokens.cache` and a missing `cost` give zeros and no panic; cost 0 books tokens with cost 0, and the booked cost is not replaced by a LiteLLM price (set a price for the model name in the test and assert the cost stays 0); reasoning tokens add to `output`.
-- `build_models`: a provider that is not connected and has source other than `api` is excluded; the label shows both names; the `/config` default marks one model; no default falls back to the first; ids with two slashes (`openrouter/anthropic/claude-x`) survive; empty input gives `[]`.
-- `split_model("openrouter/anthropic/claude-x")` is `("openrouter","anthropic/claude-x")`; `""`, `"abc"`, `"/x"`, `"x/"` are `Err` (AC 22, AC 23).
-- `parse_cache` rejects bad JSON, `{}` and `[]` (AC 20).
-- `delivered` finds a user message with equal text created at or after `sent_at_ms`, and not an older identical one.
-- `unwrap_event` accepts the envelope and the plain shape.
-- Invariant loop: for random event sequences, the tracker never yields both `Idle` and `Failed`, and never yields a second terminal step after the first.
-Constraints: no I/O, no channels, no async. Unknown shapes are skipped, never a panic (read every field through `Value::get` and `as_*`).
+Goal: `Client`, `SseReader`, `percent_encode`, `encode_segment`, `target`, `valid_id`, `valid_cwd`, `basic_auth` per 3.1; `pub mod opencode_http;`.
+Acceptance:
+- `percent_encode("/tmp/café 日本 😀 a#b&c")` is ASCII with no space, `#`, `&`, CR or LF, and decodes back to the input (invariant 3).
+- `encode_segment("a/b")` is `a%2Fb`; `""`, `"."`, `".."` are errors; `encode_segment("%2f")` gives `%252f`.
+- `valid_id`: accepts `ses_abc-123`; rejects `""`, 65 characters, `../x`, `a/b`, `a%2fb`, a string with NUL, a string with a space. `valid_cwd`: rejects relative paths and NUL, returns the canonical path for an existing directory.
+- `Client::new` rejects a password containing `\r`, `\n` or NUL. A request carries the encoded `directory` query and header; the loopback test server sees the same decoded path for accented, CJK, emoji, space, `#`, `&` and `%41` directories.
+- `SseReader`: identical events for every split point of the same bytes (loop over all split points); chunked and plain bodies; CR, LF and CRLF endings; a leading BOM; invalid UTF-8 replaced; an event over 1 MiB is dropped while buffering (memory never exceeds the cap plus one read) and the next event still parses; EOF gives `Ok(None)`; a chunk size over 16 hex digits is an error.
+- `open_events` returns `Err("HTTP 404")` on a 404; headers over 30 s are an error.
+- Error strings from `json` have the password and bearer values removed (`redact`).
+Constraints: use `http1::exchange`, `http1::parse_response` and `http1::build_request` for every non-streaming call; the SSE reader is the only new transport code. Literal `127.0.0.1` only.
 
-### Step 4: MCP injection and child variables (parallel with 2 and 3)
+### Step 4: event mapping, permission verdict, ledger variant (parallel with 2 and 5)
 
-Goal: `mcp::opencode_config`, `opencode_config_for`, `opencode_env_strip`; doc comments.
-Acceptance (AC 43 to 47): with `zilong_mcp_url` set and a key, the JSON has `mcp.zilong-router` of type `remote` with the bearer header; without a key no `headers`; `debug_mcp` set adds `mcp.feiyi` with its token; `debug_mcp` none omits it; neither gives `None`. `opencode_env_strip` returns `PASEO_PASSWORD`, `PASEO_ZILONG_API_KEY`, `PASEO_LITE_MCP_TOKEN`, `FEIYI_BACKUP_PASSPHRASE`, `CLAUDE_CODE_OAUTH_TOKEN`, `CODEX_API_KEY`, and keeps `GH_TOKEN`, `PATH`, `HOME`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`.
-Constraints: user-added MCP servers are not passed (non-goal). Build the JSON with `serde_json::json!`, never by string concatenation.
+Goal: `opencode_events.rs` per 3.2 and section 5; `Sample::Step`, `Counters.unpriced`, the `Ledger::record` branch and the card row; `pub mod opencode_events;`; `guard::names_secret_path` and `reads_secret_env` become `pub(crate)`.
+Acceptance, one unit test per row of the section 5 table, plus:
+- AC 28: updates `"He"`, `"Hello"`, delta `" wor"`, final `"Hello wor"` emit `He`, `llo`, ` wor` and nothing at the end. Repeat with `"日本"`, `"日本語"`, `"😀"`, and a mutation where the second update is `"X日本語"` (no common prefix): no panic, no emission, part resets. A delta that would end inside a character is handled by `get` returning `None` (no panic).
+- User-role text never becomes `assistant_message`; a part arriving before its role is stashed, then flushed or dropped; the stash is bounded (feed 100 messages, assert at most 64 kept).
+- AC 29: tool `running` then `completed` gives two `tool_call` items with the same `callId`; `error` gives `failed` with the message.
+- AC 30: `busy` then `idle` gives `Busy` once and `Idle` once; `idle` first gives nothing; a second `busy` gives nothing.
+- AC 31: events of another `sessionID` give no steps.
+- AC 34: `session.error` gives `Failed(text)` unchanged; `MessageAbortedError` gives `Aborted`.
+- AC 36 and L3: `permission.asked` gives `Permission` with name and arguments in a non-bypass tracker; a bypass tracker gives `Reply{once}`; `external_directory` and `doom_loop` give `Reply{reject}` in bypass; a bash command `cat ~/.local/share/opencode/auth.json` gives `Reply{reject}` in bypass; a command using `$PASEO_PASSWORD` gives `Reply{reject}`; an id like `../x` or 65 characters gives no step; an event for a session the tracker does not own gives no step.
+- AC 39 to 42: two distinct `step-finish` parts add; the same part id twice counts once; missing `tokens.cache` and `cost` give zeros, no panic, and set `unpriced`; a reported `cost: 0` books cost 0 with `unpriced` 0 and the cost is not replaced by a LiteLLM price (set a price for the model name and assert 0); reasoning adds to `output`; a card for a model with `unpriced > 0` and cost 0 carries "no cost reported".
+- `build_models` (fixtures marked "shape unverified"): both `models` as an object keyed by id and as an array parse; a provider not connected with source other than `api` is excluded; label shows both names; `/config` default marks one model, else the first; `openrouter/anthropic/claude-x` survives; empty input gives `[]`.
+- `split_model`, `parse_cache`, `delivered`, `unwrap_event` (envelope returns the directory) as in the table of section 10.
+- Invariants 1, 2, 5, 6 and 11 as loops.
+Constraints: no I/O, no async. Unknown shapes are skipped, never a panic. Every map has the bound in 3.2.
 
-### Step 5: the adapter
+### Step 5: config content, key file, env allowlist, guard path (parallel with 2 and 4)
+
+Goal: `mcp::opencode_config`, `opencode_config_for`, `opencode_env`, `write_opencode_key_file`; `SECRET_PATHS` addition in `guard.rs`.
+Acceptance (AC 43, 45, 47):
+- With `zilong_mcp_url` and a key: `mcp["zilong-router"]` is type `remote`, has the URL, and its `Authorization` value is `Bearer {file:<abs path>}`; the serialised string contains no part of the key itself (assert `!json.contains(key)`). With no key: no `headers`. With no URL: `mcp` is `{}` and the `permission` block is still present (AC 45 relaxed). `PASEO_DEBUG_MCP` on or off changes nothing: no `feiyi` entry ever (AC 44 dropped for OpenCode).
+- The `permission` block has `bash`, `edit`, `write`, `webfetch` equal to `ask`; the plan agent block denies `edit` and `write`.
+- The key file: created with mode 0600 and the exact key bytes; rewritten on change; removed when no key is configured.
+- `opencode_env`: from a sample environment containing `PATH`, `HOME`, `LANG`, `LC_ALL`, `TERM`, `TMPDIR`, `XDG_CONFIG_HOME`, `USER`, `SHELL`, `HTTPS_PROXY`, `https_proxy`, `NO_PROXY`, `SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS`, `GH_TOKEN`, `PASEO_PASSWORD`, `PASEO_ZILONG_API_KEY`, `PASEO_LITE_MCP_TOKEN`, `FEIYI_BACKUP_PASSPHRASE`, `CLAUDE_CODE_OAUTH_TOKEN`, `CODEX_API_KEY`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `RANDOM_THING`, it returns exactly the first fourteen names and none of the rest. There is no test that provider keys are kept (L4).
+- `guard`: `names_secret_path("cat ~/.local/share/opencode/auth.json", state)` and `.../opencode/auth.json` under a custom `XDG_DATA_HOME` are true; an unrelated `opencode.json` in a project is false.
+Constraints: build JSON with `serde_json::json!`. User-added MCP servers are not passed (non-goal). Never log the config string or the key.
+
+### Step 6: the adapter (needs 1 to 5)
 
 Goal: `src/providers/opencode.rs` per 3.3, `pub mod opencode;`. Not yet referenced by the manager.
 Acceptance (unit tests in the file):
-- `pick_port(Some(p))` with `p` held by a bound listener gives an error containing the port and `PASEO_OPENCODE_PORT` (AC 9); with a free `p` gives `p` (AC 8); `pick_port(None)` gives a bindable port (AC 8).
-- `is_port_in_use` matches `EADDRINUSE` and `address already in use`; not `permission denied`.
-- The retry loop helper stops after 3 attempts for in-use failures (inject the spawn as a closure; assert 3 calls, never 4, AC 10) and makes 1 attempt for a fixed port.
-- `wait_ready` with a 50 ms limit and a sender that never fires gives the timeout error (AC 11); `is_ready_line("opencode server listening on http://127.0.0.1:4096")` is true.
-- `push_tail` keeps at most 2048 bytes and never splits a UTF-8 character (AC 11).
-- `missing_binary_message("opencode")` contains the name, "not found", `npm i -g opencode-ai` and `PASEO_OPENCODE_BIN` (AC 4).
-- `should_reap`: keep-warm true never; idle 0 never (AC 14); busy never; idle elapsed true.
-- `backoff(0..6)` is 1, 2, 4, 8, 10, 10 s.
-- The function that builds the start log line has no password, key or config in its output (AC 47).
+- `pick_port(Some(p))` with `p` held by a listener gives an error containing the port and `PASEO_OPENCODE_PORT`; a free `p` gives `p`; `pick_port(None)` gives a bindable port (AC 8, AC 9).
+- `is_port_in_use` matches `EADDRINUSE` and `address already in use`, not `permission denied`.
+- The spawn loop (spawn injected as a closure): 3 in-use failures give 3 calls and never 4; a fixed port gives 1 call (AC 10).
+- `wait_ready` with a 50 ms limit and a silent sender gives the timeout error; `is_ready_line("opencode server listening on http://127.0.0.1:4096")` is true (AC 11).
+- `push_tail` keeps at most 2048 bytes and never splits a UTF-8 character.
+- `redact`: password and a bearer value are removed from an error string, a stderr tail and a debug JSON built by `debug_status` (invariant 9).
+- `missing_binary_message("opencode")` has the name, "not found", `npm i -g opencode-ai` and `PASEO_OPENCODE_BIN` (AC 4).
+- `should_reap` boundaries (AC 14); `backoff(0..6)` is 1, 2, 4, 8, 10, 10 s.
+- `is_opencode_serve(b"opencode\0serve\0--port\0123\0")` is true; `b"vim\0opencode.md"` is false.
+- `kill_group`, using a real child `sh -c 'sleep 30 & wait'` started with `process_group(0)`: both leader and grandchild are gone after the call; a child that ignores SIGTERM (`trap '' TERM`) is gone after the 3 s limit (use an injected 100 ms limit in the test).
 - The prompt body builder: `system` omitted for an empty prompt and present otherwise (AC 27); `bypassPermissions` and `build` send `agent:"build"`, `plan` sends `plan` (AC 24); the model is split into two fields (AC 23).
-Constraints: follow section 3.3 exactly. Do not refactor `codex.rs`. No `await` while holding the `Mutex`. All HTTP calls use the 30 s timeout except the SSE read. Do not log request bodies, the password or `OPENCODE_CONFIG_CONTENT`. Turn removal and the terminal event happen in one place so a turn ends with exactly one of `TurnCompleted`, `TurnFailed`, `TurnCanceled`. Events for an agent with no turn are dropped. Call `deprioritize` before adding the second `pre_exec`.
+- A session whose returned `directory` differs from the agent's `cwd` fails the turn with a message naming both; a returned id that fails `valid_id` is rejected.
+- Stdout and stderr readers keep draining: a test child writing 256 KiB to stdout after the ready line exits normally.
+Constraints: follow 3.3. Do not refactor `codex.rs`. No `await` while holding the `Mutex`. Every call except the SSE read has the 30 s timeout. The password is first used after the ready line with the child alive. Never log request bodies, `/config` bodies, the password or the config content. A turn ends with exactly one of `TurnCompleted`, `TurnFailed`, `TurnCanceled`, from one place. Events for an agent with no turn are dropped. `PDEATHSIG` is set in a `pre_exec` after `deprioritize`'s closure and only on Linux; note in a comment that it is new and relies on the current-thread runtime.
 
-### Step 6: manager wiring
+### Step 7: manager wiring
 
 Goal: section 4.1 complete; `is_supported`, `opencode_modes`, `default_mode`, `modes_for` in `providers/mod.rs`.
-Acceptance (AC 1, AC 2, AC 15 to 18 at unit level):
-- `is_supported("opencode")` true, `is_supported("gemini")` false. `modes_for("opencode")` has exactly `build`, `plan`, `bypassPermissions`; `default_mode("opencode") == "build"`. The bypass description reads "Never ask (dangerous)", the same as Claude's.
-- `cli_of`, `cli_label`, `equivalent_mode` and `may_start` tests as in 4.1.
-- `retryable_error("No OpenCode provider is connected. Run opencode auth login")` is false; `retryable_error("OpenCode server exited")` is true.
-- The PR text pastes `rg 'cli == "codex"|== "codex"' src` and explains each remaining hit (`sync_codex`, compact handling).
-Constraints: `hand_machine_to` is the only place that stops another CLI. `switch_cli` still runs only when `running.is_empty()`. Do not touch `claude.rs`. A turn for OpenCode never reaches the Claude pool.
+Acceptance (AC 1, 2, 15 to 18 at unit level):
+- `is_supported("opencode")` true, `is_supported("gemini")` false; modes exactly `build`, `plan`, `bypassPermissions`; default `build`; the bypass description reads "Never ask (dangerous)".
+- `cli_of`, `cli_label`, `equivalent_mode`, `may_start` tests as in 4.1.
+- `retryable_error("No OpenCode provider is connected. Run opencode auth login")` is false; `retryable_error("Pick another model from the list")` is false; `retryable_error("OpenCode server exited")` is true.
+- `pump` leaves the next CLI waiting while `opencode.is_stopping()` (test the pure decision function).
+- The PR text pastes `rg 'cli == "codex"|== "codex"' src` and explains each remaining hit.
+Constraints: `hand_machine_to` is the only place that stops another CLI. `switch_cli` still runs only with `running.is_empty()`. Do not touch `claude.rs`. An OpenCode turn never reaches the Claude pool.
 
-### Step 7: RPC and status wiring
+### Step 8: RPC, status and monitoring wiring
 
 Goal: section 4.2 complete.
-Acceptance: a `provider_entries` unit test has three entries; the OpenCode entry is `unavailable` for a missing binary and `ready` for a present one; `providers.opencode.enabled` and `additionalModels` apply; modes and `defaultModeId` match. `list_commands` for an OpenCode agent returns `[]`. `USAGE_SOURCES` has three entries. No code path starts OpenCode while `active_cli` is not `Some("opencode")` (AC 17).
-Constraints: no change to the wire format of existing messages beyond one more array entry.
+Acceptance: a `provider_entries` test has three entries; the OpenCode entry is `unavailable` for a missing binary and `ready` for a present one; `providers.opencode.enabled` and `additionalModels` apply. `list_commands` for an OpenCode agent returns `[]`. `USAGE_SOURCES` has three entries. No path starts OpenCode unless `active_cli == Some("opencode")` (AC 17). `daemon_status` and `debug_status` JSON, built in a test with the password and a bearer value set on the adapter, contain neither (AC 47, L8). `debug_status` has every field in 3.3. The stall warning appears when `lastEventSecs` is above `PASEO_STALL_SECS` with an active turn, and is absent when `lastEventSecs` is `null`.
+Constraints: no wire change to existing messages beyond one more array entry.
 
-### Step 8: integration tests
+### Step 9: integration tests
 
-Goal: the fake OpenCode and the tests of section 8 and 10, appended to `tests/e2e.rs`, plus one `#[ignore]`d test `opencode_real_binary` that runs a single turn against the real binary (section 12).
-Acceptance: every row of the section 10 matrix marked "e2e" exists and carries the listed name. `start_with` sets `PASEO_OPENCODE_BIN=/nonexistent/opencode` by default and writes daemon stderr to `dir/daemon.log`. Existing tests pass unchanged.
-Constraints: the fake never touches the real `~/.config/opencode`; tests that check AC 46 set `HOME` and `XDG_CONFIG_HOME` to temp directories. No wait over 20 s. The daemon kills the fake with it through `PDEATHSIG`; the tests still remove their directories.
+Goal: the fake OpenCode and the tests of sections 8 and 10 in `tests/e2e.rs`, plus one `#[ignore]`d `opencode_real_binary` test (section 12).
+Acceptance: every row of section 10 exists with its name. `start_with` sets `PASEO_OPENCODE_BIN=/nonexistent/opencode` by default and writes stderr to `dir/daemon.log`. Existing tests pass unchanged.
+Constraints: the fake never touches the real OpenCode directories; AC 46 tests set `HOME` and `XDG_*` to temp directories. No wait over 20 s. The fake spawns a grandchild (`sleep`) in the group tests.
 
-### Step 9: README
+### Step 10: README and contrib (needs step 7)
 
-Goal: the section 9 text.
-Acceptance (AC 48): every item in the section 9 list is present; `rg -n "Claude Code and Codex" README.md` shows each remaining hit is intentional.
-Constraints: apply the stop-slop rules; no em dashes; state only what the code does. Version range: "tested against OpenCode X" only with a version the engineer ran; otherwise "not yet verified against a real install". Do not claim a measured memory figure.
-
+Goal: section 9 text and the `contrib/feiyi.service` example lines.
+Acceptance (AC 48): every item of section 9 is present; `rg -n "Claude Code and Codex" README.md` shows only intentional hits.
+Constraints: stop-slop rules, no em dashes, state only what the code does. A tested OpenCode version appears only if the engineer ran it; otherwise "not yet verified against a real install". No measured memory figure unless measured.
 ## 8. Fake OpenCode for the integration tests
 
-The daemon spawns `opencode serve`, picks the port itself and passes it on the command line, so the fake has to be a child process. It lives in `tests/e2e.rs` and uses the test binary itself as the server:
+The daemon spawns `opencode serve`, picks the port and passes it on the command line, so the fake is a child process. It lives in `tests/e2e.rs` and uses the test binary itself as the server:
 
-- `fn fake_opencode(dir, scenario) -> PathBuf` writes `dir/fake-opencode-<scenario>.sh`. The script appends one line to `dir/opencode-spawns` (a spawn counter), writes `$$` to `dir/opencode-pid`, dumps the child's variables to `dir/opencode-env` and `$OPENCODE_CONFIG_CONTENT` to `dir/opencode-config`, records its own nice value (`awk '{print $19}' /proc/$$/stat`), `oom_score_adj` and `Max file size` from `/proc/$$/limits`, then runs `exec <current_exe> --exact fake_opencode_server --ignored --nocapture` with `FAKE_OPENCODE_ARGS="$*"`, `FAKE_OPENCODE_SCENARIO` and `FAKE_OPENCODE_LOG=dir/opencode-requests`.
-- `#[test] #[ignore] fn fake_opencode_server()` returns at once when `FAKE_OPENCODE_ARGS` is unset, so a plain `--ignored` run does nothing. Otherwise it parses `--port` from the args, builds a current-thread tokio runtime, binds `127.0.0.1:port`, prints `opencode server listening on http://127.0.0.1:<port>` and serves.
-- The server is a hand-rolled loop on `tokio::net::TcpListener`: read the request head and body, answer, write one JSON line per request to the log (`method`, `path`, `query`, `x-opencode-directory`, whether `authorization` was present, `body`).
-- Routes: `GET /global/event` (chunked SSE: `server.connected`, then whatever the scenario pushes, as the envelope shape), `GET /event` (404 in most scenarios, plain shape in the fallback scenario), `GET /provider`, `GET /config`, `POST /session`, `GET /session/{id}`, `GET /session/status`, `GET /session/{id}/message`, `POST /session/{id}/prompt_async` (204, then the scenario script runs against the open stream), `POST /session/{id}/abort`, `POST /permission/{id}/reply`.
-- Scenarios (`FAKE_OPENCODE_SCENARIO`): `text` (busy, reasoning, text parts with a repeated update, tool running then completed, two `step-finish` parts one of them repeated, idle), `permission` (asks, waits for the reply route, completes or fails the tool by the reply), `hang` (busy and nothing else; abort produces `MessageAbortedError` and idle), `abort_fails` (abort route returns 500), `error` (`session.error` with a quota message), `die` (exits mid-stream), `drop` (closes the SSE socket once mid-turn; status route reports idle after the reconnect), `inuse_once` and `inuse_always` (exit before ready printing `Error: EADDRINUSE`), `two_sessions` (interleaves events of two sessions), `no_provider` (`/provider` has none connected), `slow_ack` (delays `prompt_async` past the client timeout, then really delivers), `gone` (`GET /session/{id}` returns 404).
-- Directories: the fake decodes the `directory` query and the header once with a percent-decoder and logs both decoded values, so a test can compare them to the agent's `cwd`.
+- `fn fake_opencode(dir, scenario, launcher: bool) -> PathBuf` writes `dir/fake-opencode-<scenario>.sh`. The script appends a line to `dir/opencode-spawns`, writes `$$` to `dir/opencode-pid`, dumps its variables to `dir/opencode-env` and `$OPENCODE_CONFIG_CONTENT` to `dir/opencode-config`, records its nice value (`awk '{print $19}' /proc/$$/stat`), `oom_score_adj`, the `Max file size` limit, its process group id (`ps -o pgid= -p $$`) and its working directory, then `exec <current_exe> --exact fake_opencode_server --ignored --nocapture` with `FAKE_OPENCODE_ARGS="$*"`, `FAKE_OPENCODE_SCENARIO` and `FAKE_OPENCODE_LOG=dir/opencode-requests`. With `launcher: true` the script is a wrapper that starts the real fake with `exec` through a second script, as the npm launcher does, so the group-kill test covers a launcher in front of the server.
+- `#[test] #[ignore] fn fake_opencode_server()` returns at once when `FAKE_OPENCODE_ARGS` is unset. Otherwise it parses `--port`, builds a current-thread runtime, binds `127.0.0.1:port`, prints `opencode server listening on http://127.0.0.1:<port>`, spawns a grandchild `sleep 600` whose pid goes to `dir/opencode-grandchild`, and serves. In scenario `noisy` it writes 256 KiB to stdout and stderr right after the ready line.
+- The server is a hand-rolled loop on `tokio::net::TcpListener`. Per request it logs one JSON line: method, path, query, decoded `directory` query, decoded `x-opencode-directory`, whether `authorization` was present, body.
+- Routes: `GET /global/event` (chunked SSE, envelope shape), `GET /event` (404, or plain shape in `fallback`), `GET /provider`, `GET /config`, `POST /session`, `GET /session/{id}`, `GET /session/status`, `GET /session/{id}/message`, `POST /session/{id}/prompt_async` (204, then the script runs against the open stream), `POST /session/{id}/abort`, `POST /permission/{id}/reply`.
+- Scenarios: `text` (busy, reasoning, text with a repeated update, tool running then completed, two `step-finish` parts one repeated, idle), `permission` (asks, waits for the reply route, completes or fails the tool by the reply), `permission_secret` (asks to read `auth.json`, and separately `external_directory`), `hang`, `abort_fails`, `error`, `die`, `drop`, `inuse_once`, `inuse_always`, `two_sessions`, `no_provider`, `slow_ack`, `gone`, `wrong_dir` (session exists but reports another directory), `foreign_session` (events for a session the daemon never created, including a `permission.asked`), `empty` (busy then idle with no parts, AC 35), `fallback` (`/global/event` 404, plain events on `/event`), `noisy`, `no_cost` (a `step-finish` with no `cost`).
+- Rejected: a Rust server inside the test process (the daemon picks the port and spawns a process anyway).
 
-Rejected alternative: a Rust server inside the test process. The daemon would need a port known in advance, which clashes with AC 9's pre-bind check, and the daemon spawns a process anyway.
+## 9. README changes (AC 48)
 
+| README place | Change |
+|---|---|
+| line 7 and the table header | Three providers. |
+| new row after line 23 (`Codex`) | OpenCode: one shared `opencode serve` on 127.0.0.1, one SSE stream, per-request project directory, model list cached on disk. |
+| line 25 `One CLI at a time` | Three CLIs; OpenCode model listing starts the server only when OpenCode is the active CLI; the old OpenCode process group is gone before the next CLI starts. |
+| line 30 `Usage` | OpenCode tokens and cost per model from OpenCode's own per-step figures; free and local models show 0; "no cost reported" when OpenCode sent none; the per-chat total cost is not shown for OpenCode chats. |
+| line 31 `Usage limits` | OpenCode excluded; a rate-limit error fails the turn. |
+| line 34 `MCP servers` | OpenCode gets zilong-router only; the `feiyi` debug MCP server is not given to OpenCode; servers added in the app are not passed. |
+| line 37 idle cost | Add `opencode serve` and the variables. Say it has not been measured, or give the measured figure. |
+| lines 107, 222-223 install | Official script or `npm i -g opencode-ai`, then `opencode auth login` once. feiyi never stores API keys and never reads OpenCode's data directory (it holds transcripts and plaintext provider keys; the daemon only adds its path to the secret-guard list). `PASEO_OPENCODE_BIN` for a binary outside `PATH`. |
+| settings table after line 246 | Five rows: `PASEO_OPENCODE_BIN`, `PASEO_OPENCODE_KEEP_WARM` (`true`), `PASEO_OPENCODE_IDLE_SECS` (`300`, 0 = never), `PASEO_OPENCODE_MAX_ACTIVE` (`auto`), `PASEO_OPENCODE_PORT` (unset; a port in use fails the start). |
+| lines 249, 255, 260, 270 | Auto-compact and resume-after-limit do not apply. The prompt goes in the `system` field. The child gets an allowlisted environment only. |
+| new subsection "OpenCode security" | Permissions: `ask` for bash, edit, write and webfetch; plan is read-only; bypass answers `once` but never `external_directory` or `doom_loop`, and every request is string-matched against the secret-path and secret-variable rules, which is not a sandbox. A guard plugin is deferred. The server password protects against other local users and browsers, not against the agent's own shells, which can read it; for real isolation run OpenCode under bwrap or as a separate uid. The `{file:}` key reference is unverified against a real install. |
+| new subsection "What OpenCode lacks" | Waiting on usage limits, auto-compact, roles and sub-agents, slash commands, images (text arrives with a note), reasoning-effort picker, plan or limit windows, RTK, per-server MCP toggles, Paseo's tool bridge, the guard plugin. Cold start on every switch. Empty model picker until the first OpenCode turn when no cache exists (note text: "Start an OpenCode chat to load models"). OpenCode's own network traffic (providers, sharing) is outside feiyi's control; feiyi sets `OPENCODE_DISABLE_AUTOUPDATE=1`. |
+| capacity guidance (near line 27) | The OpenCode server needs well over 64 pids; with `--pids-limit` use at least 256 until measured. |
+| systemd and Docker notes (near line 219) | A systemd user unit has a short `PATH`: set `Environment=PATH=...` and `PASEO_OPENCODE_BIN=/abs/path`. In Docker, add the binary by bind mount or a derived image and keep `auth.json` on a volume. |
+| line 329 and 383 | `agent_processes` lists the OpenCode server; source map gains `src/providers/opencode*.rs` and `src/http1.rs`. |
 ## 9. README changes (AC 48)
 
 | README place | Change |
@@ -468,7 +561,8 @@ CI jobs: unit = `cargo test --bins`; e2e = `cargo test --test e2e -- --test-thre
 | 12 | e2e | same test as AC 6 (request order) |
 | 13 | e2e | `opencode_child_gets_agent_priority` (nice 10, `oom_score_adj` at least the daemon's, file size limit set) |
 | 14 | unit + e2e | `opencode::tests::should_reap_boundaries`; e2e `opencode_idle_child_is_stopped_and_idle_zero_keeps_it` |
-| 15, 16 | e2e | `opencode_takes_its_turn_in_the_one_cli_queue` (claude, then opencode, then codex fake; at no sample do two child pids exist; FIFO order of completions) |
+| 15 | e2e | `opencode_takes_its_turn_in_the_one_cli_queue` (claude, then opencode, then codex fake; FIFO order of completions; no sample has two CLI processes) |
+| 16 | e2e | `opencode_group_is_gone_before_the_next_cli_starts` (reworded AC 16: old process group, including the fake's grandchild, gone within 2 s of the switch; the next CLI's first spawn happens after the `CliStopped` wake, checked by timestamps) plus unit `manager::tests::pump_waits_while_opencode_is_stopping` |
 | 17 | unit + e2e | `manager::tests::may_start_table`; e2e `opencode_model_list_never_starts_the_server_while_another_cli_is_active` (cache served, no spawn; empty list and note without cache) |
 | 18 | e2e | `opencode_max_active_one_queues_the_second_turn` (`PASEO_OPENCODE_MAX_ACTIVE=1`, two agents, the second waits) |
 | 19 | unit | `opencode_events::tests::models_only_from_connected_or_api_sources` |
@@ -487,15 +581,17 @@ CI jobs: unit = `cargo test --bins`; e2e = `cargo test --test e2e -- --test-thre
 | 32 | e2e | `opencode_stop_aborts_and_cancels` (abort route called, `turn_canceled`, no completed or failed) |
 | 33 | e2e | `opencode_stop_while_idle_is_a_no_op` (no abort request in the log, no error) |
 | 34 | unit + e2e | `opencode_events::tests::session_error_fails_with_text_unchanged`; e2e `opencode_session_error_fails_the_turn` |
-| 35 | e2e | `opencode_empty_turn_goes_through_the_retry_path` (`PASEO_RETRY_MAX=1`, second prompt is sent) |
+| 35 | e2e | `opencode_empty_turn_goes_through_the_retry_path` (scenario `empty`) (`PASEO_RETRY_MAX=1`, second prompt is sent) |
 | 36 | e2e | `opencode_permission_prompt_allow` (agent shows the request, approve posts `once`) |
 | 37 | e2e | `opencode_permission_deny_continues_and_tool_fails` |
 | 38 | e2e | `opencode_cancel_and_server_death_clear_pending_permission` (resolved event broadcast, late approve ignored) |
 | 39 to 42 | unit + e2e | `usage::tests::opencode_step_*`, `opencode_events::tests::step_finish_*`; e2e reads the usage report card `opencode:<model>` and checks tokens and cost |
-| 43 to 45 | unit + e2e | `mcp::tests::opencode_config_*`; e2e reads `dir/opencode-config` for the three configurations |
-| 46 | e2e | `opencode_never_writes_the_users_config_dir` (mtimes and file list of the temp `XDG_CONFIG_HOME` and `HOME/.config/opencode` equal before and after) |
-| 47 | unit + e2e | `mcp::tests::opencode_env_strip_*`; e2e `opencode_child_has_no_daemon_secrets_and_the_log_has_no_key` (env dump lacks `PASEO_PASSWORD`; `daemon.log` lacks the bearer key and the server password) |
-| 48 | review | README checklist in step 9 |
+| 43 | unit + e2e | `mcp::tests::opencode_config_zilong_uses_a_file_reference`; e2e reads `dir/opencode-config` and `dir/opencode-env` and asserts no bearer value appears in either |
+| 44 | dropped for OpenCode | `mcp::tests::opencode_config_never_has_the_feiyi_server` (replaces AC 44) |
+| 46 | e2e | `opencode_never_writes_the_users_config_dir` (mtimes and file list of the temp `XDG_CONFIG_HOME`, `XDG_DATA_HOME` and `HOME/.config/opencode` equal before and after) |
+| 45 | unit + e2e | `mcp::tests::opencode_config_without_mcp_has_permission_only` (relaxed AC 45: config always present, no MCP entries) |
+| 47 | unit + e2e | `mcp::tests::opencode_env_allowlist`, `opencode::tests::redact_*`, `opencode::tests::status_has_no_secret`; e2e `opencode_child_has_only_allowlisted_variables_and_the_log_has_no_secret` (env dump equals the allowlist subset plus the three OpenCode variables; `daemon.log`, `daemon_status` and `agent_processes` lack the password and any bearer value) |
+| 48 | review | README checklist in step 10 |
 | edge: server dies | e2e | `opencode_server_death_mid_turn_fails_the_turn_and_next_turn_restarts` |
 | edge: SSE drop | e2e | `opencode_stream_drop_reconnects_and_finishes_the_turn` (scenario `drop`; and a unit test of `backoff`) |
 | edge: abort fails | e2e | `opencode_failed_abort_cancels_locally_and_next_turn_aborts_first` |
@@ -504,6 +600,14 @@ CI jobs: unit = `cargo test --bins`; e2e = `cargo test --test e2e -- --test-thre
 | edge: prompt timeout | e2e | `opencode_slow_prompt_ack_is_not_sent_twice` (scenario `slow_ack`; exactly one user message) |
 | edge: images | e2e | `opencode_image_attachment_sends_text_and_a_note` |
 | edge: provider switch | e2e | `switching_provider_to_opencode_maps_mode_and_drops_session` |
+| new AC 49 (stream drop) | e2e | `opencode_stream_drop_reconnects_and_finishes_the_turn`; also `opencode_fallback_event_path_when_global_is_404` (scenario `fallback`) |
+| new AC 50 (permission hardening) | unit + e2e | `opencode_events::tests::permission_*`; e2e `opencode_bypass_rejects_external_directory_and_secret_reads` (scenario `permission_secret`: reject posted, no prompt), `opencode_bypass_applies_only_to_the_live_bypass_turn`, `opencode_events_for_foreign_sessions_get_no_reply_and_no_usage` (scenario `foreign_session`) |
+| new AC 51 (process group) | e2e | `opencode_group_dies_on_idle_reap`, `opencode_group_dies_on_switch_to_claude`, `opencode_group_dies_on_daemon_shutdown`, each with the plain fake and the launcher-style fake, asserting the grandchild pid is gone; `opencode_stale_pid_file_is_swept_at_start`; `opencode_output_over_64_kib_does_not_block_the_child` (scenario `noisy`) |
+| new AC 52 (redaction) | unit + e2e | covered by the AC 47 row |
+| new AC 53 (directory binding) | unit + e2e | `opencode_resume_with_a_different_session_directory_fails` (scenario `wrong_dir`); `opencode_hostile_ids_are_rejected_before_any_request` (stored session id `../x`, `a%2fb`, NUL, 65 characters: no request in the log); `opencode_directory_containing_a_percent_sequence_arrives_intact_or_is_refused` |
+| edge: no cost | unit + e2e | `usage::tests::opencode_no_cost_reported_card`; e2e scenario `no_cost` |
+| edge: capacity | unit | `opencode::tests::rss_feeds_capacity_observe` (pure function that sums server plus descendants) |
+| edge: D4 note | e2e | `opencode_model_list_note_text_when_no_cache_and_not_active` (asserts the exact text "Start an OpenCode chat to load models") |
 
 Property-style tests use deterministic loops, no new dev-dependency (section 14).
 
@@ -536,6 +640,17 @@ Property-style tests use deterministic loops, no new dev-dependency (section 14)
 | queue | next CLI starts while OpenCode still has a process | none expected | `hand_machine_to` blocks, then stops, before the next start | `opencode_takes_its_turn_in_the_one_cli_queue` |
 | shutdown | daemon killed | none | child dies with it (`PDEATHSIG`); next start cannot reuse a port it does not own | `opencode_daemon_restart_*` |
 | config | bad `PASEO_OPENCODE_PORT` text | `parse_port` | warn and pick a free port | unit |
+| spawn | grandchild or launcher outlives the leader | group check after `child.wait()` | `killpg` SIGTERM, 3 s, SIGKILL, again after wait; `CliStopped` only when the group is gone | `opencode_group_dies_*` |
+| spawn | stale child from a crashed daemon | pid file plus `/proc/<pid>/cmdline` is `opencode serve` | kill its group at start; never attach | `opencode_stale_pid_file_is_swept_at_start` |
+| spawn | child output fills a pipe | child blocks | readers drain for the life of the child | scenario `noisy` |
+| start | password sent too early | n/a by construction | `Client` is built after the ready line with the child alive | unit |
+| ids | hostile session or request id | `valid_id`, `encode_segment` fail | no request sent; turn fails with a message | `opencode_hostile_ids_*` |
+| session | session belongs to another directory | `directory` differs from `cwd` | turn fails, nothing sent | `opencode_resume_with_a_different_session_directory_fails` |
+| stream | event for an unknown session, or envelope directory mismatch | not in `session_agent`, or directory differs | dropped; no prompt, no reply, no usage | `opencode_events_for_foreign_sessions_*` |
+| permission | request names a secret path or variable, or is `external_directory` or `doom_loop` | `permission_verdict` | reject, in bypass too | `opencode_bypass_rejects_*` |
+| config | `{file:}` not supported by the real binary | real-binary test or a `session.error` | zilong not injected, one log line, key never in a variable | real-binary test (manual) |
+| status | stream silent with an active turn | `lastEventSecs` above `PASEO_STALL_SECS` | warning in `daemon_status` | step 8 test |
+| capacity | the server grows | `rss_mb` into `observe()` | `auto` capacity falls | unit |
 
 ## 12. Open risks and what cannot be verified without a real OpenCode install
 
@@ -555,8 +670,22 @@ Nobody ran OpenCode while planning. The fake server proves the daemon's own logi
 12. Whether OpenCode's tool shells inherit `OPENCODE_CONFIG_CONTENT`. If they do (likely), a tool command can read the MCP keys. The README says so.
 13. D4 trade-off: an empty OpenCode model picker until the first OpenCode turn on a fresh install. The lead may prefer to allow listing at no active CLI and accept the two-process race; that needs a one-time arbitration, which this plan does not design.
 
-One end-to-end test against the real binary, `#[ignore]`d and run by hand (`cargo test --test e2e -- --ignored opencode_real_binary`), is part of step 8: it runs one turn with a free model and checks `turn_completed`. It covers items 1, 3, 4, 5 and 8 once a human runs it.
+One end-to-end test against the real binary, `#[ignore]`d and run by hand (`cargo test --test e2e -- --ignored opencode_real_binary`), is part of step 9: it runs one turn with a free model and checks `turn_completed`. It covers items 1, 3, 4, 5 and 8 once a human runs it.
 
+
+Added after review (lead decision 10):
+
+14. The `/provider` response shape: `models` may be an object keyed by id or an array, and `source` and `connected` semantics may differ. Test fixtures are marked "shape unverified" and cover both forms.
+15. The `prompt_async` body: field names `agent`, `model`, `system`, `parts`, and whether a `system` field is accepted.
+16. `opencode serve` flags: `--hostname`, `--port`, and whether `--port 0` works and the ready line prints the bound port. Until confirmed the plan uses the free-port pick (L6).
+17. Whether the server sends `server.heartbeat` and how often. The plan does not rely on it (no read timeout).
+18. What abort does to a pending permission request. The plan clears its own pending set first, so a late answer is ignored either way.
+19. Whether the password is visible in tool shells. The plan assumes yes (the child's variables are inherited), and the README says so.
+20. The `permission` and `agent.plan.permission` keys in `OPENCODE_CONFIG_CONTENT`, and whether `ask` is the right value name.
+21. Whether `{file:/abs/path}` substitution works inside a header value of an `mcp` entry (L2).
+22. The launcher: whether `opencode serve` run through the npm shim leaves a child that outlives its parent. The group kill covers it; the launcher-style fake tests the shape, not the real shim.
+
+The ignored real-binary test (`opencode_real_binary`) runs one turn against a real install and prints the version, the first SSE event names and the `/provider` shape for the engineer to compare with the fixtures. It is a release gate together with the measurement of `opencode serve` RSS, pids and threads on a 1 GB machine.
 ## 13. Pre-mortem
 
 Assume it shipped and broke. The five likeliest causes:
@@ -564,8 +693,8 @@ Assume it shipped and broke. The five likeliest causes:
 1. Event shapes differ from the plan, so no text appears or turns never end. Prevention: unknown shapes are skipped; a turn also finishes through the post-reconnect status check and the stall watchdog (`PASEO_STALL_SECS`); the real-binary test; the README states the tested version. Detection in production: `agent_processes` shows `activeTurns` with no events.
 2. Two CLIs run at once after the three-way change (a missed two-way branch, or `codex_may_start` left as `!= Some("claude")`). Prevention: `hand_machine_to` is the single stopper, `may_start` is pure and table-tested, the PR greps for remaining `"codex"` comparisons, the queue e2e samples child pids.
 3. OpenCode turns routed to the Claude pool because `cli_of` defaults to Claude. Prevention: `is_supported` flips only in step 6 together with `cli_of`; unit test for `cli_of("opencode")`; e2e shows no Claude process for an OpenCode agent.
-4. Daemon secrets or MCP keys leak through the child's variables or the log. Prevention: prefix strip (`PASEO_*`, `FEIYI_*`, `CLAUDE_CODE_*`), no logging of config or password, e2e greps `opencode-env` and `daemon.log`; README names the remaining exposure.
-5. Orphaned or stuck `opencode serve` (daemon crash, kill that misses, idle never reaped). Prevention: `PDEATHSIG`, `kill_on_drop`, `reap` each tick, `shutdown` in the manager's exit path, `agent_processes` shows pid and idle seconds, pid file check in the e2e idle test.
+4. Daemon secrets, the server password or an MCP key leak through the child's variables, the config string, a log line or a status JSON. Prevention: `env_clear` plus an allowlist, the key in a 0600 file referenced by `{file:}`, `redact` on every error and tail, status tests that look for the values, an e2e that diffs the env dump against the allowlist. The password still reaches the agent's own shells, which the README states.
+5. Orphaned or stuck `opencode serve` or its grandchildren (launcher shim, crash, kill that misses the group). Prevention: `process_group(0)`, group SIGTERM then SIGKILL (also after `wait`), `CliStopped` gating the next CLI, `PDEATHSIG`, a pid file sweep at start, e2e with a grandchild and a launcher-style fake for idle, switch and shutdown.
 
 ## 14. Invariants for QA property tests
 
@@ -583,6 +712,10 @@ Deterministic loops with a xorshift generator; no new dev-dependency.
 10. `should_reap` is false whenever keep-warm is on, idle is 0, or a turn is active.
 11. After `TurnFailed` or `TurnCanceled` no `TurnCompleted` follows for the same turn.
 
+12. After any sequence of `run_turn`, `abandon`, `reap`, `shutdown` and exits, no process of an earlier generation survives longer than 3 s plus the SIGKILL, and `CliStopped` is sent once per generation.
+13. For any hostile string (path traversal, `%2f`, NUL, CR, LF, 10 KiB) given as a session id, permission id or cwd, no request is written to the socket.
+14. For any `permission.asked` with a secret-path or secret-variable match, or `external_directory` or `doom_loop`, the verdict is `Reject` in every mode.
+15. No request or reply is made for a session absent from `session_agent`, for any event sequence.
 ## 15. Edge-case checklist (feiyi-edge-cases), answered for this plan
 
 | Group | Answer |
@@ -590,7 +723,7 @@ Deterministic loops with a xorshift generator; no new dev-dependency.
 | Inputs: empty, one, max, over | Empty prompt follows the manager's rule, nothing special. Long prompt is one request body, no daemon limit, 30 s timeout; the response body cap is 16 MiB, an SSE event cap 8 MiB (dropped, logged at debug). Empty model list handled (AC 21). Handled by `opencode_no_provider_*`, unit cap tests. |
 | Inputs: duplicates | Repeated events: text by emitted length, tools by status change, `step-finish` by part id. Handled by invariants 1 and 2. |
 | Inputs: Unicode and odd strings | Directory and path segments are percent-encoded; NUL and newlines cannot reach a header. `cwd` is a Rust `String`, so non-UTF-8 paths cannot reach the adapter (N/A by type). Handled by the unicode-directory e2e and invariant 3. |
-| Inputs: malformed or missing fields | Missing numbers are 0, unknown shapes skipped, bad JSON or SSE lines logged at debug and skipped. Handled by the step 3 tests. |
+| Inputs: malformed or missing fields | Missing numbers are 0, unknown shapes skipped, bad JSON or SSE lines logged at debug and skipped. Handled by the step 4 tests. |
 | State: first run | No cache, no config content, no session: all handled (AC 17, AC 25, AC 45). |
 | State: older data | The cache file and `Sample::Step` are new; an unknown ledger variant is never written to disk (the ledger stores `Counters`). N/A. |
 | State: crash or restart mid-operation | Child dies with the daemon; stored session id resumes; the running turn ends failed through the existing restart path. Handled by `opencode_daemon_restart_*`. |
@@ -602,9 +735,9 @@ Deterministic loops with a xorshift generator; no new dev-dependency.
 | Resources: disk | Only the cache file is written; failure logged and ignored. |
 | Resources: large input | Timeline items clipped to 16 KiB by `tools::clip`; message list reads capped at 16 MiB. |
 | Resources: dependency slow or garbage | Timeouts, `Err` strings, skipped events. |
-| Resources: unbounded growth | Per-turn maps are dropped at the turn end; stash capped at 64 messages; stderr tail 2 KiB; request log is the fake's only. |
+| Resources: unbounded growth | Per-turn tracker maps are bounded (512 parts, 256 tools, 256 steps, 64 stashed messages); SSE event 1 MiB and body 16 MiB caps enforced while reading; stderr tail 2 KiB; stdout and stderr drained so pipes never fill. |
 | Resources: smallest machine | One extra child, inside the one-CLI queue, with the agent OOM score and nice level. Memory unmeasured (section 12 item 9). |
-| Permissions and trust | Loopback only, random per-launch password, `directory` comes from the stored agent record, daemon secrets stripped, MCP keys only in `OPENCODE_CONFIG_CONTENT`, never logged. Bypass auto-allows with `once`. Remaining exposure in section 17. |
+| Permissions and trust | Loopback only, random per-launch password sent only after the ready line, `directory` taken from the stored agent record and canonicalised, session ids and request ids validated and encoded, sessions bound to their directory, foreign sessions ignored, env allowlist, no secret in the config string, permission block of `ask`, bypass rejects `external_directory`, `doom_loop` and anything the guard matchers flag. Remaining exposure in section 17. |
 | UI: empty, loading, error, offline, disabled | Empty list with note (AC 17); loading is the normal cold-start state; errors are failed turns with the texts of the spec; an unavailable provider shows as unavailable; `enabled:false` already works through `ProviderOverrides`. The app was not inspected (section 12 item 11). |
 | UI: slow response, repeated taps, leaving mid-request | Repeated stop is a no-op; repeated send combines; the manager owns state, so leaving the screen changes nothing. |
 
@@ -612,14 +745,27 @@ Deterministic loops with a xorshift generator; no new dev-dependency.
 
 Rollout: merge steps in order; CI must be green on `unit` and `e2e` after each. The provider is inert until a user installs OpenCode: with the binary missing it lists as unavailable and nothing spawns. No data migration, no new persistent state except `opencode-models.json` and ledger entries under provider `opencode`. Release notes mention the five variables. Then the lead's own daemon runs the 30-day metric from the spec. Smoke test after deploy (per the deploy gate): `list_available_providers` shows OpenCode, one chat on a cheap connected model completes, stop works, the Usage screen shows the card, `agent_processes` shows the server pid and it disappears after a switch to Claude.
 
-Rollback: revert the merge commit. Agents saved with `provider: "opencode"` in `agents.json` would then fail to load as supported; before reverting on a daemon that has such agents, switch them to Claude or Codex with `set_agent_model_request`, or archive them. The ledger keeps the `opencode` rows harmlessly. A softer off switch without a revert: `providers.opencode.enabled=false` through `set_daemon_config`, or leave the binary off `PATH`.
+Rollback: revert the merge commit; the pid file and `opencode-zilong.key` are inert files under the state dir and can be deleted. Agents saved with `provider: "opencode"` in `agents.json` would then fail to load as supported; before reverting on a daemon that has such agents, switch them to Claude or Codex with `set_agent_model_request`, or archive them. The ledger keeps the `opencode` rows harmlessly. A softer off switch without a revert: `providers.opencode.enabled=false` through `set_daemon_config`, or leave the binary off `PATH`.
 
 ## 17. Assessments handed over by the lead
 
-Devops infrastructure assessment: none was handed to me with the brief. Planner's notes only: no new dependency, no workflow edit (`build.yml` already runs `cargo test --test e2e` and `--bins`), no new CI secret, no Docker change. The runtime image needs the `opencode` binary only for users who want the provider (`PASEO_OPENCODE_BIN` or `PATH`); the docs say so. The binary-size impact is the hand-rolled client and event mapping, about 1000 lines before `opt-level = "z"`.
+### Devops infrastructure assessment (findings applied)
 
-Security assessment: none was handed to me with the brief. Planner's findings, folded into the steps: (a) the localhost server is guarded by a random per-launch password where the tested version supports it (step 5); (b) the child gets no `PASEO_*`, `FEIYI_*` or `CLAUDE_CODE_*` variables and no `CODEX_API_KEY` (step 4); (c) MCP bearer keys travel in `OPENCODE_CONFIG_CONTENT`, which OpenCode's tool shells may inherit, so an agent in bypass mode could read them: a known exposure, documented in the README, and the Claude guard hook does not cover OpenCode; (d) provider API keys such as `ANTHROPIC_API_KEY` stay in the child's variables because OpenCode may need them; (e) bypass mode runs commands unattended with the same warning text as Claude's, with the file size limit and OOM ranking applied; (f) the directory and header values are percent-encoded, so a stored session id or path cannot inject a header or a second request; (g) the daemon never attaches to a server it did not start.
+- No `build.yml` change: the existing `cargo test --bins` and `cargo test --test e2e` cover everything, and the fake OpenCode needs only `sh`, `awk`, `ps` and `sleep`, present on `ubuntu-latest`.
+- Capacity: the OpenCode server plus its descendants feeds `observe()` (step 7, step 8) so `auto` capacity reacts to its real size. `slots("opencode")` on `auto` may under-allow because it reuses the Claude-sized figure; accepted.
+- Monitoring: `debug_status` fields, `add_proc_info` enrichment (descendants, rssMb, threads, fds), a one-time `opencode --version` log, and a stall warning in `daemon_status`.
+- Packaging notes go to the README and `contrib/feiyi.service`: pids-limit of at least 256 until measured, a systemd `PATH` and absolute `PASEO_OPENCODE_BIN`, Docker binary by bind mount or derived image, `auth.json` on a volume, and that feiyi never reads OpenCode's data directory.
+- Release gate: measure `opencode serve` RSS, pids and threads on a 1 GB machine with one session before release. Not a risk to accept; a blocker for the release, not for the merge.
 
+### Security assessment (findings applied)
+
+- Child variables are an allowlist; provider keys are not passed (L4).
+- The zilong key lives in a 0600 file referenced with `{file:}`; the debug MCP server is not passed (L2).
+- Permissions: `ask` block, read-only plan, bypass limited to live bypass turns, `external_directory` and `doom_loop` always rejected, guard matchers on every request, `auth.json` in `SECRET_PATHS` (L3). The matchers are string matching and not a sandbox; a guard plugin is deferred.
+- HTTP hardening in `http1.rs` and the SSE reader; request line built from fixed text plus encoded values (security item 7).
+- Ids, cwd and directory binding (L7); redaction (L8).
+- Process containment: own group, group kill, pid file sweep, `PDEATHSIG` as a second measure (L5).
+- Accepted exposure: the server password and the allowlisted variables are visible to the agent's own shells. The password defends against other local users and browsers, not against the agent. Upgrade path: bwrap or a separate uid.
 ## 18. Report back items for the lead
 
-Done criteria for the build: all steps merged, CI green. To be reported as not verified: everything in section 12. Decisions the lead may want to reverse: D2 (third file), D3 (global stream), D4 (listing only when OpenCode is active), D12 (bypass id).
+Done criteria for the build: all steps merged, CI green. To be reported as not verified: everything in section 12. Decisions applied from the lead are L1 to L10 (section 1). The only lead decision not applied as written: L6's preference for `--port 0`; the unverified list does not allow it, so the plan uses the free-port pick with 3 attempts, which L6 names as the fallback. Planner decisions the lead may want to reverse: D2 (extra files), D3 (global stream), D4 (listing only when OpenCode is active), D12 (bypass id).

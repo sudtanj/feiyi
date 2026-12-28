@@ -1,0 +1,2 @@
+- Per-server MCP toggles for opencode in the app. Zilong-router is on when configured. Servers the user added in the app are not passed to OpenCode.
+- A guard plugin for OpenCode (the secret-path and secret-variable rules apply to permission requests by string matching only; this is not a sandbox).

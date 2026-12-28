@@ -4,6 +4,7 @@
 
 use crate::config::Config;
 use crate::directory_sync::Kind;
+use crate::providers::antigravity::Antigravity;
 use crate::providers::claude::{ClaudePool, SendOutcome};
 use crate::providers::codex::Codex;
 use crate::providers::opencode::OpenCode;
@@ -42,7 +43,7 @@ fn context_reached(used: u64, max: Option<u64>, pct: u64, cap: u64) -> bool {
 }
 
 /// Every CLI the manager can run, in table order, with its display name.
-static CLIS: [(&str, &str); 3] = [("claude", "Claude Code"), ("codex", "Codex"), ("opencode", "OpenCode")];
+static CLIS: [(&str, &str); 4] = [("claude", "Claude Code"), ("codex", "Codex"), ("opencode", "OpenCode"), ("antigravity", "Antigravity")];
 
 /// The CLI that serves a provider.
 pub(crate) fn cli_of(provider: &str) -> &'static str {
@@ -111,7 +112,7 @@ impl Cli {
             name,
             plain: false,
             handle,
-            list_may_start: |active| !matches!(active, Some("claude" | "opencode")),
+            list_may_start: |active| !matches!(active, Some("claude" | "opencode" | "antigravity")),
             max_active: |c| c.claude_max_live,
             keep_warm: |c| c.claude_keep_warm,
             bin: |c| c.claude_bin.as_str(),
@@ -125,6 +126,8 @@ impl Cli {
             "codex" => Cli { max_active: |c| c.codex_max_active, keep_warm: |c| c.codex_keep_warm, bin: |c| c.codex_bin.as_str(), ..row },
             // Listing starts only while OpenCode is active, so two cold starts cannot race.
             "opencode" => Cli { plain: true, list_may_start: |active| active == Some("opencode"), max_active: |c| c.opencode_max_active, keep_warm: |c| c.opencode_keep_warm, bin: |c| c.opencode_bin.as_str(), ..row },
+            // Antigravity lists no models through a process; the flag only keeps cold starts from racing.
+            "antigravity" => Cli { plain: true, list_may_start: |active| active == Some("antigravity"), max_active: |c| c.antigravity_max_active, keep_warm: |c| c.antigravity_keep_warm, bin: |c| c.antigravity_bin.as_str(), ..row },
             _ => row,
         }
     }
@@ -146,7 +149,7 @@ fn must_wait_for_stopping(next_cli: &str, rows: &[Cli]) -> bool {
 }
 
 /// The table for the rows the daemon runs; `codex` and `opencode` are the typed adapters.
-fn build_clis(codex: &Codex, opencode: &OpenCode, events: &mpsc::UnboundedSender<ProviderEvent>) -> Vec<Cli> {
+fn build_clis(codex: &Codex, opencode: &OpenCode, antigravity: &Antigravity, events: &mpsc::UnboundedSender<ProviderEvent>) -> Vec<Cli> {
     let (c, e) = (codex.clone(), events.clone());
     let (c2, c3, c4) = (codex.clone(), codex.clone(), codex.clone());
     let codex_row = Cli {
@@ -194,7 +197,29 @@ fn build_clis(codex: &Codex, opencode: &OpenCode, events: &mpsc::UnboundedSender
         models: Arc::new(move || o4.cached_models()),
         ..Cli::new("opencode", Some(Arc::new(opencode.clone())))
     };
-    vec![Cli::new("claude", None), codex_row, opencode_row]
+    let (a, e) = (antigravity.clone(), events.clone());
+    let (a2, a3, a4) = (antigravity.clone(), antigravity.clone(), antigravity.clone());
+    let antigravity_row = Cli {
+        start: Arc::new(move |spec: AgentSpec, text: String| {
+            let (antigravity, events, id) = (a.clone(), e.clone(), spec.id.clone());
+            tokio::spawn(async move {
+                if let Err(error) = antigravity.run_turn(spec, text).await {
+                    let _ = events.send(ProviderEvent::TurnFailed { agent_id: id, error });
+                }
+            });
+        }),
+        interrupt: Arc::new(move |id: String| {
+            let antigravity = a2.clone();
+            tokio::spawn(async move { antigravity.interrupt(&id).await });
+        }),
+        warm: Arc::new(move || -> Warm {
+            let antigravity = a3.clone();
+            Box::pin(async move { antigravity.warm_up().await })
+        }),
+        models: Arc::new(move || a4.cached_models()),
+        ..Cli::new("antigravity", Some(Arc::new(antigravity.clone())))
+    };
+    vec![Cli::new("claude", None), codex_row, opencode_row, antigravity_row]
 }
 
 /// The mode on `provider` closest to `mode` from the other provider.
@@ -208,6 +233,9 @@ fn equivalent_mode<'a>(mode: &'a str, provider: &str) -> &'a str {
         ("acceptEdits", "codex") => "auto",
         ("full-access", "opencode") => "bypassPermissions",
         ("read-only", "opencode") => "plan",
+        ("full-access", "antigravity") => "bypassPermissions",
+        ("read-only", "antigravity") => "plan",
+        ("auto", "antigravity") => "default",
         _ if modes_for(provider).as_array().is_some_and(|ms| ms.iter().any(|x| x["id"] == mode)) => mode,
         _ => crate::providers::default_mode(provider),
     }
@@ -423,13 +451,14 @@ impl Manager {
         let mut claude = ClaudePool::new(cfg.clone(), events_tx.clone());
         let codex = Codex::new(cfg.clone(), events_tx.clone());
         let opencode = OpenCode::new(cfg.clone(), events_tx.clone());
-        let auto = [cfg.claude_max_live, cfg.codex_max_active, cfg.opencode_max_active].contains(&crate::capacity::Mode::Auto);
+        let antigravity = Antigravity::new(cfg.clone(), events_tx.clone());
+        let auto = [cfg.claude_max_live, cfg.codex_max_active, cfg.opencode_max_active, cfg.antigravity_max_active].contains(&crate::capacity::Mode::Auto);
         let capacity = crate::capacity::Capacity::new(auto, cfg.agent_mb, cfg.auto_max_agents, cfg.auto_stable);
         if let crate::capacity::Mode::Fixed(n) = cfg.claude_max_live {
             claude.set_max_live(n);
         }
-        let clis = build_clis(&codex, &opencode, &events_tx);
-        let mut manager = Manager { cfg, server_id, store, agents, claude, codex, opencode, clis, active_cli: None, running: HashSet::new(), cli_queue: VecDeque::new(), capacity, released_at: None, bcast, events_tx, agents_dirty: false, pairing_url, projects, workspaces, cmds_tx, checkout: crate::checkout::Watcher::start(), started_at: now_iso(), waiters: Vec::new(), push_tokens, clients: Vec::new(), daemon_config, usage, schedules, sync: crate::directory_sync::DirectorySync::new(), chunks: HashMap::new(), chunk_deadline: None, last_trim: Instant::now() };
+        let clis = build_clis(&codex, &opencode, &antigravity, &events_tx);
+        let mut manager = Manager { cfg, server_id, store, agents, claude, codex, opencode, antigravity, clis, active_cli: None, running: HashSet::new(), cli_queue: VecDeque::new(), capacity, released_at: None, bcast, events_tx, agents_dirty: false, pairing_url, projects, workspaces, cmds_tx, checkout: crate::checkout::Watcher::start(), started_at: now_iso(), waiters: Vec::new(), push_tokens, clients: Vec::new(), daemon_config, usage, schedules, sync: crate::directory_sync::DirectorySync::new(), chunks: HashMap::new(), chunk_deadline: None, last_trim: Instant::now() };
         manager.migrate_agent_workspaces();
         (manager, events_rx)
     }
@@ -2280,7 +2309,7 @@ mod tests {
     }
 
     fn cli_rows_for_tests() -> Vec<Cli> {
-        vec![Cli::new("claude", None), Cli::stub("codex", Stub::new()), Cli::stub("opencode", Stub::new())]
+        vec![Cli::new("claude", None), Cli::stub("codex", Stub::new()), Cli::stub("opencode", Stub::new()), Cli::stub("antigravity", Stub::new())]
     }
 
     #[test]
@@ -2310,8 +2339,8 @@ mod tests {
     fn rows_keep_their_fixed_order_and_flags() {
         let rows = cli_rows_for_tests();
         let names: Vec<&str> = rows.iter().map(|r| r.name).collect();
-        assert_eq!(names, ["claude", "codex", "opencode"], "Claude first, unique names");
-        assert!(cli_row(&rows, "opencode").plain && !cli_row(&rows, "codex").plain && !cli_row(&rows, "claude").plain);
+        assert_eq!(names, ["claude", "codex", "opencode", "antigravity"], "Claude first, unique names");
+        assert!(cli_row(&rows, "opencode").plain && cli_row(&rows, "antigravity").plain && !cli_row(&rows, "codex").plain && !cli_row(&rows, "claude").plain);
         assert!(cli_row(&rows, "claude").handle.is_none() && cli_row(&rows, "codex").handle.is_some());
     }
 

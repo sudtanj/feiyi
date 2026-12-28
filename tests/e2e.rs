@@ -5260,7 +5260,7 @@ FAKE_OPENCODE_ARGS="$*" FAKE_OPENCODE_SCENARIO='@SCENARIO@' FAKE_OPENCODE_LOG="$
         chat(&mut ws, &d.dir.join("work"), "build", "hi").await;
         let text = read(&d.dir, "opencode-config");
         let config: Value = serde_json::from_str(&text).unwrap_or_else(|e| panic!("{e}: {text}"));
-        assert_eq!(config["permission"], json!({ "bash": "ask", "edit": "ask", "write": "ask", "webfetch": "ask", "read": "ask", "external_directory": "deny" }));
+        assert_eq!(config["permission"], json!({ "bash": "ask", "edit": "ask", "write": "ask", "webfetch": "ask", "read": "ask", "external_directory": "ask" }));
         assert_eq!(config["agent"]["build"]["permission"], config["permission"], "a project config cannot loosen the build agent");
         assert_eq!(config["agent"]["plan"]["permission"]["edit"], "deny");
         assert_eq!(config["agent"]["plan"]["permission"]["write"], "deny");

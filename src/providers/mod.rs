@@ -7,6 +7,7 @@ pub mod codex;
 pub mod opencode;
 pub mod opencode_events;
 pub mod opencode_http;
+pub mod proc;
 pub mod tools;
 
 use serde_json::Value;

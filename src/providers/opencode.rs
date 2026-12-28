@@ -8,7 +8,7 @@
 //! otherwise it starts on first use and stops after `opencode_idle` with no running turns.
 
 use super::opencode_events::{self as events, Ask, Step, Tracker};
-use super::opencode_http::{self as http, redact, Client};
+use super::opencode_http::{self as http, redact, scrub, Client};
 use super::{AgentSpec, EventTx, ProviderEvent};
 use crate::config::Config;
 use serde_json::{json, Value};
@@ -85,6 +85,8 @@ struct State {
     stderr_tail: String,
     /// agentId -> session whose abort failed; the next turn aborts it first.
     abort_retry: HashMap<String, String>,
+    /// Agents canceled before their turn was registered (cold start); `start_turn` ends them.
+    canceled: HashSet<String>,
     next_serial: u64,
     restarts: u64,
     port_race_retries: u64,
@@ -93,6 +95,8 @@ struct State {
 }
 
 struct Inner {
+    stream_dead: Duration,
+    abort_fallback: Duration,
     cfg: Config,
     events: EventTx,
     start_lock: tokio::sync::Mutex<()>,
@@ -173,17 +177,6 @@ fn push_tail(tail: &mut String, line: &str) {
 
 fn missing_binary_message(bin: &str) -> String {
     format!("OpenCode ({bin}) was not found. Install it with `npm i -g opencode-ai` or `curl -fsSL https://opencode.ai/install | bash`, or set PASEO_OPENCODE_BIN to its path.")
-}
-
-/// Removes the password, its Basic token and every `Bearer <token>` value.
-fn scrub(text: &str, password: &str) -> String {
-    let basic = http::basic_auth(password);
-    let mut secrets: Vec<&str> = text.split("Bearer ").skip(1).filter_map(|rest| rest.split_whitespace().next()).collect();
-    if !password.is_empty() {
-        secrets.push(password);
-        secrets.push(basic.strip_prefix("Basic ").unwrap_or_default());
-    }
-    redact(text, &secrets)
 }
 
 fn should_reap(keep_warm: bool, idle: Duration, since_activity: Duration, busy: bool) -> bool {
@@ -278,14 +271,24 @@ fn same_dir(reported: &str, cwd: &str) -> bool {
     reported == cwd || std::fs::canonicalize(reported).is_ok_and(|p| p == Path::new(cwd))
 }
 
+/// Start time of a process in clock ticks since boot (field 22 of `/proc/<pid>/stat`).
+fn start_time(pid: i32) -> Option<u64> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    stat.rsplit(") ").next()?.split_whitespace().nth(19)?.parse().ok()
+}
+
 /// Kill an `opencode serve` group a crashed daemon left behind. Nothing ever attaches to it.
+/// The pid file holds `<pid> <start time>`; a reused pid has another start time and is left alone.
 fn sweep_stale(cfg: &Config) {
     let path = cfg.home.join(PID_FILE);
-    let Some(pid) = std::fs::read_to_string(&path).ok().and_then(|t| t.trim().parse::<i32>().ok()) else { return };
+    let text = std::fs::read_to_string(&path).unwrap_or_default();
+    let mut fields = text.split_whitespace();
+    let Some(pid) = fields.next().and_then(|t| t.parse::<i32>().ok()) else { return };
+    let started = fields.next().and_then(|t| t.parse::<u64>().ok());
     let cmdline = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
-    if pid > 1 && is_opencode_serve(&cmdline) {
+    if pid > 1 && started.is_some() && start_time(pid) == started && is_opencode_serve(&cmdline) {
         crate::log!("opencode: stopping a server left behind by an earlier daemon (pid {pid})");
-        // SAFETY: the pid file names a group leader this daemon started; the cmdline check guards against a reused pid.
+        // SAFETY: the pid file names a group leader this daemon started; its start time and cmdline guard against a reused pid.
         unsafe { libc::killpg(pid, libc::SIGKILL) };
     }
     let _ = std::fs::remove_file(&path);
@@ -305,7 +308,10 @@ impl OpenCode {
         sweep_stale(&cfg);
         let models = Self::disk_models(&cfg);
         let state = State { models, ..State::default() };
-        OpenCode { inner: Arc::new(Inner { cfg, events, start_lock: tokio::sync::Mutex::new(()), state: Mutex::new(state) }) }
+        // Tests only: `PASEO_OPENCODE_TEST_TIMEOUTS=<ms>` shortens both waits; unset, nothing changes.
+        let short = std::env::var("PASEO_OPENCODE_TEST_TIMEOUTS").ok().and_then(|v| v.parse().ok()).map(Duration::from_millis);
+        let (stream_dead, abort_fallback) = (short.unwrap_or(STREAM_DEAD), short.unwrap_or(ABORT_FALLBACK));
+        OpenCode { inner: Arc::new(Inner { stream_dead, abort_fallback, cfg, events, start_lock: tokio::sync::Mutex::new(()), state: Mutex::new(state) }) }
     }
 
     fn models_path(cfg: &Config) -> PathBuf {
@@ -394,13 +400,13 @@ impl OpenCode {
             return Err(missing_binary_message(&cfg.opencode_bin));
         }
         let neutral = neutral_dir()?;
-        if let Err(e) = crate::mcp::write_opencode_key_file(cfg) {
-            crate::warn!("could not write the OpenCode key file: {e}");
-        }
         let password = format!("{}{}", crate::util::new_id(), crate::util::new_id());
         let client = spawn_with_retries(cfg.opencode_port, |port| {
             let (this, neutral, password) = (self.clone(), neutral.clone(), password.clone());
             async move {
+                if this.inner.state.lock().unwrap().blocked {
+                    return Err("OpenCode is stopped while another CLI is active".to_string());
+                }
                 let started = this.start_server(port, &neutral, &password).await;
                 if started.as_ref().is_err_and(|e| is_port_in_use(e)) {
                     this.inner.state.lock().unwrap().port_race_retries += 1;
@@ -488,6 +494,9 @@ impl OpenCode {
     /// One attempt: spawn, wait for the ready line, then open the stream. The password is first
     /// used after the ready line, with the child still alive.
     async fn start_server(&self, port: u16, neutral: &Path, password: &str) -> Result<Arc<Client>, String> {
+        if let Err(e) = crate::mcp::write_opencode_key_file(&self.inner.cfg) {
+            crate::warn!("could not write the OpenCode key file: {e}");
+        }
         let mut child = self.spawn_child(port, password, neutral)?;
         let (Some(pid), Some(stdout), Some(stderr)) = (child.id(), child.stdout.take(), child.stderr.take()) else {
             return Err("OpenCode exited as it started".into());
@@ -508,7 +517,11 @@ impl OpenCode {
             st.proc = Some(Proc { client: None, pgid, pid, port, generation, kill: Some(kill_tx), started_at: crate::util::now_iso() });
             generation
         };
-        if let Err(e) = crate::util::write_atomic(&self.inner.cfg.home.join(PID_FILE), format!("{pid}\n").as_bytes(), false) {
+        let pid_line = match start_time(pid as i32) {
+            Some(started) => format!("{pid} {started}\n"),
+            None => format!("{pid}\n"),
+        };
+        if let Err(e) = crate::util::write_atomic(&self.inner.cfg.home.join(PID_FILE), pid_line.as_bytes(), false) {
             crate::warn!("could not write the OpenCode pid file: {e}");
         }
         crate::log!("opencode serve started (generation {generation}, port {port})");
@@ -538,7 +551,16 @@ impl OpenCode {
             self.kill_and_wait().await;
             return Err(format!("OpenCode server exited right after starting: {}", self.tail()));
         }
-        let client = Arc::new(Client::new(port, password)?);
+        let client = Arc::new(Client::new(port, password)?.redacting(self.inner.cfg.zilong_api_key.as_deref().unwrap_or_default()));
+        // Something else may hold the port, or the server may ignore the password: 401 or nothing is trusted.
+        let probe = client.status_without_password("/session", CALL_TIMEOUT).await;
+        if !matches!(probe, Ok(401)) {
+            self.kill_and_wait().await;
+            return Err(match probe {
+                Ok(status) => format!("OpenCode answered {status} without the password, so feiyi did not use it. Check the OpenCode version and what else listens on port {port}."),
+                Err(e) => format!("OpenCode did not answer the password check: {e}"),
+            });
+        }
         if let Some(p) = self.inner.state.lock().unwrap().proc.as_mut() {
             p.client = Some(client.clone());
         }
@@ -554,6 +576,12 @@ impl OpenCode {
     fn tail(&self) -> String {
         let st = self.inner.state.lock().unwrap();
         scrub(st.stderr_tail.trim(), &st.password)
+    }
+
+    /// Error text from the server or its stream, without the password, bearer values or the zilong key.
+    fn scrubbed(&self, text: &str) -> String {
+        let text = scrub(text, &self.inner.state.lock().unwrap().password);
+        redact(&text, &[self.inner.cfg.zilong_api_key.as_deref().unwrap_or_default()])
     }
 
     fn stop(&self) {
@@ -581,6 +609,10 @@ impl OpenCode {
             let mut st = self.inner.state.lock().unwrap();
             if st.proc.as_ref().map(|p| p.generation) == Some(generation) {
                 st.proc = None;
+            }
+            // Before `stopping` clears: the next start rewrites the key, and must not lose it to this.
+            if st.proc.is_none() {
+                let _ = crate::mcp::remove_opencode_key_file(&self.inner.cfg);
             }
             st.stopping = false;
             st.known_sessions.clear();
@@ -612,6 +644,7 @@ impl OpenCode {
 
     pub fn shutdown(&self) {
         self.stop();
+        let _ = crate::mcp::remove_opencode_key_file(&self.inner.cfg);
     }
 
     /// Allow or forbid starting the server (only one CLI runs at a time).
@@ -738,6 +771,7 @@ impl OpenCode {
     // ---- turns ----
 
     pub async fn run_turn(&self, spec: AgentSpec, text: String) -> Result<(), String> {
+        self.inner.state.lock().unwrap().canceled.remove(&spec.id);
         let result = self.start_turn(&spec, &text).await;
         if result.is_err() {
             self.forget(&spec.id);
@@ -751,9 +785,12 @@ impl OpenCode {
         if let Some(id) = stored.filter(|id| !http::valid_id(id)) {
             return Err(format!("OpenCode session id {id:?} not found: it is not a valid id"));
         }
+        let wanted = spec.model.as_deref().filter(|m| !m.is_empty() && *m != "default");
+        if let Some(id) = wanted {
+            events::split_model(id)?;
+        }
         let client = self.ensure_started().await?;
         let mode = spec.mode_id.as_deref().unwrap_or("build");
-        let wanted = spec.model.as_deref().filter(|m| !m.is_empty() && *m != "default");
         let (provider, model) = self.resolve_model(&client, wanted).await?;
         let retry = self.inner.state.lock().unwrap().abort_retry.remove(&spec.id);
         if let Some(old) = retry {
@@ -772,10 +809,14 @@ impl OpenCode {
             let mut st = self.inner.state.lock().unwrap();
             st.next_serial += 1;
             let serial = st.next_serial;
-            let tracker = Tracker::new(&session, now_ms(), &format!("{provider}/{model}"), mode == "bypassPermissions");
+            let tracker = Tracker::new(&session, now_ms(), &format!("{provider}/{model}"), mode == "bypassPermissions").in_dir(&cwd);
             st.session_agent.insert(session.clone(), spec.id.clone());
             st.turns.insert(spec.id.clone(), Turn { serial, session: session.clone(), cwd: cwd.clone(), tracker, pending: HashSet::new(), aborting: false });
             st.last_activity = Some(Instant::now());
+        }
+        if self.inner.state.lock().unwrap().canceled.remove(&spec.id) {
+            self.end_turn(&spec.id, End::Canceled);
+            return Ok(());
         }
         if let Some(note) = note {
             self.emit(ProviderEvent::Timeline { agent_id: spec.id.clone(), item: json!({ "type": "notification", "level": "warning", "message": note }) });
@@ -837,12 +878,17 @@ impl OpenCode {
     pub async fn interrupt(&self, agent_id: &str) {
         let client = self.client();
         let target = {
-            let mut st = self.inner.state.lock().unwrap();
+            let mut guard = self.inner.state.lock().unwrap();
+            let st = &mut *guard;
             match (st.turns.get_mut(agent_id), client) {
                 (Some(t), Some(client)) if !t.aborting => {
                     t.aborting = true;
                     t.pending.clear();
                     Some((t.session.clone(), t.cwd.clone(), t.serial, client))
+                }
+                (None, _) => {
+                    st.canceled.insert(agent_id.to_string());
+                    None
                 }
                 _ => None,
             }
@@ -851,7 +897,7 @@ impl OpenCode {
         if self.post_abort(&client, &session, &cwd).await {
             let (this, agent) = (self.clone(), agent_id.to_string());
             tokio::spawn(async move {
-                tokio::time::sleep(ABORT_FALLBACK).await;
+                tokio::time::sleep(this.inner.abort_fallback).await;
                 if this.with_turn(&agent, |t| t.serial == serial) == Some(true) {
                     this.end_turn(&agent, End::Canceled);
                 }
@@ -884,7 +930,15 @@ impl OpenCode {
             match client.open_events(path, None).await {
                 Ok(mut reader) => {
                     self.inner.state.lock().unwrap().stream.path = path;
-                    while let Ok(Some(data)) = reader.next_event().await {
+                    loop {
+                        let data = match reader.next_event().await {
+                            Ok(Some(data)) => data,
+                            Ok(None) => break,
+                            Err(e) => {
+                                crate::log!("opencode: event stream read failed: {e}");
+                                break;
+                            }
+                        };
                         down_since = None;
                         attempt = 0;
                         self.on_data(&data, &mut connected, &client);
@@ -900,8 +954,8 @@ impl OpenCode {
                 }
                 Err(e) => crate::log!("opencode: event stream: {e}"),
             }
-            if down_since.get_or_insert_with(Instant::now).elapsed() >= STREAM_DEAD {
-                crate::warn!("opencode: event stream down for {} s, stopping the server", STREAM_DEAD.as_secs());
+            if down_since.get_or_insert_with(Instant::now).elapsed() >= self.inner.stream_dead {
+                crate::warn!("opencode: event stream down for {:?}, stopping the server", self.inner.stream_dead);
                 self.fail_turns("lost the connection to the OpenCode server");
                 self.stop();
                 return;
@@ -995,7 +1049,7 @@ impl OpenCode {
                     let aborting = self.with_turn(agent_id, |t| t.aborting).unwrap_or(false);
                     self.end_turn(agent_id, if aborting { End::Canceled } else { End::Completed });
                 }
-                Step::Failed(error) => self.end_turn(agent_id, End::Failed(error)),
+                Step::Failed(error) => self.end_turn(agent_id, End::Failed(self.scrubbed(&error))),
                 Step::Aborted => self.end_turn(agent_id, End::Canceled),
             }
         }
@@ -1028,13 +1082,21 @@ impl OpenCode {
         };
         let Some((session, cwd, client)) = target else { return };
         let (Ok(id), Ok(seg)) = (http::encode_segment(request_id), http::encode_segment(&session)) else { return };
-        let route = client.json("POST", &format!("/permission/{id}/reply"), Some(&cwd), Some(&json!({ "reply": reply })), CALL_TIMEOUT).await;
-        let result = match route {
-            Err(e) if e.starts_with("HTTP 404") => client.json("POST", &format!("/session/{seg}/permissions/{id}"), Some(&cwd), Some(&json!({ "response": reply })), CALL_TIMEOUT).await,
-            other => other,
+        let send = || async {
+            let route = client.json("POST", &format!("/permission/{id}/reply"), Some(&cwd), Some(&json!({ "reply": reply })), CALL_TIMEOUT).await;
+            match route {
+                Err(e) if e.starts_with("HTTP 404") => client.json("POST", &format!("/session/{seg}/permissions/{id}"), Some(&cwd), Some(&json!({ "response": reply })), CALL_TIMEOUT).await,
+                other => other,
+            }
+        };
+        let result = match send().await {
+            Err(_) => send().await,
+            ok => ok,
         };
         if let Err(e) = result {
             crate::warn!("opencode: could not answer a permission request: {e}");
+            self.post_abort(&client, &session, &cwd).await;
+            self.end_turn(agent_id, End::Failed("could not answer a permission request".into()));
         }
     }
 }

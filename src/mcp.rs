@@ -284,12 +284,26 @@ pub fn opencode_config(cfg: &Config) -> Option<String> {
         }
         mcp.insert(NAME.to_string(), server);
     }
+    // A project's opencode.json can override the top-level `permission`; repeating the map under
+    // each agent feiyi names (plan is stricter) keeps it from loosening the defaults.
+    let ask = json!({ "bash": "ask", "edit": "ask", "write": "ask", "webfetch": "ask", "read": "ask", "external_directory": "deny" });
     let config = json!({
-        "permission": { "bash": "ask", "edit": "ask", "write": "ask", "webfetch": "ask" },
-        "agent": { "plan": { "permission": { "edit": "deny", "write": "deny", "bash": "ask" } } },
+        "permission": ask,
+        "agent": {
+            "build": { "permission": ask },
+            "plan": { "permission": { "edit": "deny", "write": "deny", "bash": "ask", "webfetch": "ask", "read": "ask", "external_directory": "deny" } },
+        },
         "mcp": mcp,
     });
     serde_json::to_string(&config).ok()
+}
+
+/// Removes the key file; the server has read it by the time it listens.
+pub fn remove_opencode_key_file(cfg: &Config) -> std::io::Result<()> {
+    match std::fs::remove_file(opencode_key_path(cfg)) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
 }
 
 /// Writes the zilong key where `opencode_config` points (0600, the key and nothing else), or
@@ -297,10 +311,7 @@ pub fn opencode_config(cfg: &Config) -> Option<String> {
 pub fn write_opencode_key_file(cfg: &Config) -> std::io::Result<Option<PathBuf>> {
     let path = opencode_key_path(cfg);
     let Some(key) = &cfg.zilong_api_key else {
-        return match std::fs::remove_file(&path) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
-            _ => Ok(None),
-        };
+        return remove_opencode_key_file(cfg).map(|_| None);
     };
     crate::util::write_atomic(&path, key.as_bytes(), true)?;
     Ok(Some(path))
@@ -507,10 +518,25 @@ mod tests {
     fn opencode_config_without_mcp_has_permission_only() {
         let cfg = oc_cfg();
         let config = parsed(&cfg);
-        assert_eq!(config["permission"], json!({ "bash": "ask", "edit": "ask", "write": "ask", "webfetch": "ask" }));
+        let ask = json!({ "bash": "ask", "edit": "ask", "write": "ask", "webfetch": "ask", "read": "ask", "external_directory": "deny" });
+        assert_eq!(config["permission"], ask);
+        assert_eq!(config["agent"]["build"]["permission"], ask, "a project config cannot loosen the build agent");
+        assert_eq!(config["agent"]["plan"]["permission"]["read"], "ask");
+        assert_eq!(config["agent"]["plan"]["permission"]["external_directory"], "deny");
         assert_eq!(config["agent"]["plan"]["permission"]["edit"], "deny");
         assert_eq!(config["agent"]["plan"]["permission"]["write"], "deny");
         assert!(config.get("mcp").map_or(true, |m| m.as_object().is_some_and(|o| o.is_empty())), "{config}");
+        let _ = std::fs::remove_dir_all(&cfg.home);
+    }
+
+    #[test]
+    fn opencode_key_file_can_be_removed_and_removing_twice_is_fine() {
+        let mut cfg = oc_cfg();
+        cfg.zilong_api_key = Some("sk-one".into());
+        let path = write_opencode_key_file(&cfg).unwrap().unwrap();
+        remove_opencode_key_file(&cfg).unwrap();
+        assert!(!path.exists());
+        remove_opencode_key_file(&cfg).unwrap();
         let _ = std::fs::remove_dir_all(&cfg.home);
     }
 

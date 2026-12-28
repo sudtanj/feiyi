@@ -90,10 +90,23 @@ pub fn redact(text: &str, secrets: &[&str]) -> String {
     out
 }
 
+/// Removes the password, its Basic token and every `Bearer <token>` value.
+pub fn scrub(text: &str, password: &str) -> String {
+    let basic = basic_auth(password);
+    let mut secrets: Vec<&str> = text.split("Bearer ").skip(1).filter_map(|rest| rest.split_whitespace().next()).collect();
+    if !password.is_empty() {
+        secrets.push(password);
+        secrets.push(basic.strip_prefix("Basic ").unwrap_or_default());
+    }
+    redact(text, &secrets)
+}
+
 pub struct Client {
     port: u16,
     password: String,
     auth: String,
+    /// Another secret to keep out of error text (the zilong key).
+    secret: String,
 }
 
 impl Client {
@@ -101,12 +114,18 @@ impl Client {
         if password.bytes().any(|b| matches!(b, b'\r' | b'\n' | 0)) {
             return Err("the OpenCode password holds a line break or NUL".into());
         }
-        Ok(Client { port, password: password.to_string(), auth: basic_auth(password) })
+        Ok(Client { port, password: password.to_string(), auth: basic_auth(password), secret: String::new() })
+    }
+
+    /// Also keep `secret` out of error text.
+    pub fn redacting(mut self, secret: &str) -> Client {
+        self.secret = secret.to_string();
+        self
     }
 
     fn redact(&self, text: &str) -> String {
         let token = self.auth.strip_prefix("Basic ").unwrap_or_default();
-        redact(text, &[self.password.as_str(), self.auth.as_str(), token])
+        scrub(&redact(text, &[self.password.as_str(), self.auth.as_str(), token, self.secret.as_str()]), &self.password)
     }
 
     fn head(&self, method: &str, path: &str, dir: Option<&str>, body: Option<&Value>, accept: &str) -> Result<Vec<u8>, String> {
@@ -137,6 +156,17 @@ impl Client {
             http1::parse_response(&raw, MAX_BODY, Truncation::Error)
         };
         tokio::time::timeout(timeout, work).await.map_err(|_| "timed out".to_string())?
+    }
+
+    /// The status of `GET path` sent without the password.
+    pub async fn status_without_password(&self, path: &str, timeout: Duration) -> Result<u16, String> {
+        let request = http1::build_request("GET", path, &format!("127.0.0.1:{}", self.port), &[("Accept", "application/json")], None)?;
+        let work = async {
+            let mut stream = TcpStream::connect(self.addr()).await.map_err(|e| e.to_string())?;
+            let raw = http1::exchange(&mut stream, &request, MAX_BODY, timeout).await?;
+            http1::parse_response(&raw, MAX_BODY, Truncation::Error)
+        };
+        tokio::time::timeout(timeout, work).await.map_err(|_| "timed out".to_string())?.map(|(status, _)| status)
     }
 
     /// A non-2xx status becomes `Err("HTTP {status}: {clipped, redacted body}")`; an empty body is `Null`.
@@ -644,5 +674,14 @@ mod tests {
         assert!(got.is_err(), "{got:?}");
         let got = events(CHUNKED, vec![b"zz\r\n".to_vec()]).await;
         assert!(got.is_err(), "{got:?}");
+    }
+
+    #[test]
+    fn client_errors_lose_bearer_values_the_password_and_the_extra_secret() {
+        let client = Client::new(4096, "dummy-password").unwrap().redacting("zl-key-1");
+        let out = client.redact("Authorization: Bearer abc.def-123 and zl-key-1 and dummy-password");
+        for leaked in ["abc.def-123", "zl-key-1", "dummy-password"] {
+            assert!(!out.contains(leaked), "{leaked} in {out}");
+        }
     }
 }

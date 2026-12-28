@@ -3460,7 +3460,7 @@ mod opencode_e2e {
             (st.scenario.clone(), st.password.clone(), st.log.clone())
         };
         let expected = format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("opencode:{password}")));
-        let auth_ok = password.is_empty() || req.headers.get("authorization") == Some(&expected);
+        let auth_ok = password.is_empty() || scenario == "no_auth" || req.headers.get("authorization") == Some(&expected);
         let body = serde_json::from_slice::<Value>(&req.body).unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&req.body).into_owned()));
         append_log(
             &log,
@@ -3477,6 +3477,7 @@ mod opencode_e2e {
         let segs: Vec<&str> = req.path.trim_matches('/').split('/').collect();
         match (req.method.as_str(), segs.as_slice()) {
             ("GET", ["global", "event"]) if scenario == "fallback" => respond(&mut sock, 404, &json!({ "error": "not found" })).await,
+            ("GET", ["global", "event"]) if scenario == "dead_stream" && sh.lock().unwrap().prompts > 0 => respond(&mut sock, 503, &json!({ "error": "gone" })).await,
             ("GET", ["global", "event"]) => sse(sh, sock, true).await,
             ("GET", ["event"]) if scenario == "fallback" => sse(sh, sock, false).await,
             ("GET", ["provider"]) if scenario == "provider_error" => respond(&mut sock, 500, &json!({ "error": "provider-list-exploded" })).await,
@@ -3520,6 +3521,9 @@ mod opencode_e2e {
                     st.aborts += 1;
                     st.scenario == "abort_fails" && st.aborts == 1
                 };
+                if scenario == "abort_hangs" {
+                    return respond(&mut sock, 200, &json!(true)).await;
+                }
                 if fail {
                     return respond(&mut sock, 500, &json!({ "error": "abort-failed" })).await;
                 }
@@ -3532,6 +3536,7 @@ mod opencode_e2e {
                 emit(&sh, id, idle_event(id));
                 respond(&mut sock, 200, &json!(true)).await
             }
+            ("POST", ["permission", _, "reply"]) if scenario == "reply_fails" => respond(&mut sock, 500, &json!({ "error": "reply-failed" })).await,
             ("POST", ["permission", _, "reply"]) if scenario == "legacy_reply" => respond(&mut sock, 404, &json!({ "error": "no such route" })).await,
             ("POST", ["permission", pid, "reply"]) => {
                 let answer = serde_json::from_slice::<Value>(&req.body).ok().and_then(|b| b["reply"].as_str().map(String::from)).unwrap_or_default();
@@ -3563,6 +3568,9 @@ mod opencode_e2e {
         }
         // Held back so a daemon that sends its prompt before reading `server.connected` is caught.
         pause(500).await;
+        if sh.lock().unwrap().scenario == "slow_connect" {
+            pause(1500).await;
+        }
         let (tx, mut rx) = mpsc::unbounded_channel::<Option<String>>();
         let log = {
             let mut st = sh.lock().unwrap();
@@ -3619,8 +3627,15 @@ mod opencode_e2e {
         let assistant = ev("message.updated", json!({ "info": { "id": mid, "sessionID": sid, "role": "assistant", "providerID": provider, "modelID": model } }));
         let mut parts: Vec<Value> = Vec::new();
         match (scenario.as_str(), n) {
-            ("hang", _) | ("abort_fails", 1) => {
+            ("hang" | "stall" | "abort_hangs", _) | ("abort_fails", 1) => {
                 emit(&sh, &sid, assistant);
+            }
+            ("dead_stream", _) => {
+                emit(&sh, &sid, assistant);
+                pause(200).await;
+                for (tx, _) in sh.lock().unwrap().subs.drain(..) {
+                    let _ = tx.send(None);
+                }
             }
             ("empty", 1) => {
                 emit(&sh, &sid, assistant);
@@ -3692,7 +3707,7 @@ mod opencode_e2e {
                 pause(300).await;
                 emit(&sh, &sid, asked(&sid, &format!("per_late_{sid}"), "bash", &["echo late"], Some("echo late")));
             }
-            ("permission" | "legacy_reply", _) => {
+            ("permission" | "legacy_reply" | "reply_fails", _) => {
                 emit(&sh, &sid, assistant);
                 let tool_id = part_id("c");
                 emit(&sh, &sid, upd(toolpart(&sid, &mid, &tool_id, "call_p", "running", None, None)));
@@ -4145,7 +4160,9 @@ FAKE_OPENCODE_ARGS="$*" FAKE_OPENCODE_SCENARIO='@SCENARIO@' FAKE_OPENCODE_LOG="$
         let connected = log.iter().find(|r| r["method"] == "SSE").expect("stream opened")["t"].as_u64().unwrap();
         let prompt_at = log.iter().find(|r| r["path"].as_str().is_some_and(|p| p.ends_with("/prompt_async"))).unwrap()["t"].as_u64().unwrap();
         assert!(prompt_at >= connected, "prompt at {prompt_at} before server.connected at {connected}");
-        assert!(log.iter().filter(|r| r["method"] != "SSE").all(|r| r["authOk"] == true && r["auth"] == true), "{log:?}");
+        let (open, authed): (Vec<&Value>, Vec<&Value>) = log.iter().filter(|r| r["method"] != "SSE").partition(|r| r["auth"] == false);
+        assert!(matches!(open.as_slice(), [r] if r["method"] == "GET" && r["path"] == "/session" && r["authOk"] == false), "only the password check goes without it: {open:?}");
+        assert!(authed.iter().all(|r| r["authOk"] == true), "{log:?}");
         let body = &prompt_bodies(&d.dir)[0];
         assert_eq!(body["agent"], "build", "{body}");
         assert_eq!(body["model"], json!({ "providerID": "fakeprov", "modelID": "fake-model" }), "{body}");
@@ -4437,7 +4454,7 @@ FAKE_OPENCODE_ARGS="$*" FAKE_OPENCODE_SCENARIO='@SCENARIO@' FAKE_OPENCODE_LOG="$
         std::fs::create_dir_all(dir.join("home")).unwrap();
         let mut bystander = std::process::Command::new("sleep").arg("600").process_group(0).spawn().unwrap();
         let _guard = KillGroup(bystander.id() as i32);
-        std::fs::write(dir.join("home").join(OPENCODE_PID_FILE), format!("{}\n", bystander.id())).unwrap();
+        std::fs::write(dir.join("home").join(OPENCODE_PID_FILE), format!("{} {}\n", bystander.id(), start_time_of(bystander.id()))).unwrap();
         let d = start_opencode(dir, "text", false, &[]);
         assert!(bystander.try_wait().unwrap().is_none(), "an unrelated process was killed");
         drop(d);
@@ -4452,11 +4469,32 @@ FAKE_OPENCODE_ARGS="$*" FAKE_OPENCODE_SCENARIO='@SCENARIO@' FAKE_OPENCODE_LOG="$
         let _guard = KillGroup(leader.id() as i32);
         wait_until("stale child started", || pid_in(&dir, "stale-grandchild").is_some()).await;
         let grandchild = pid_in(&dir, "stale-grandchild").unwrap();
-        std::fs::write(dir.join("home").join(OPENCODE_PID_FILE), format!("{}\n", leader.id())).unwrap();
+        std::fs::write(dir.join("home").join(OPENCODE_PID_FILE), format!("{} {}\n", leader.id(), start_time_of(leader.id()))).unwrap();
         let d = start_opencode(dir, "text", false, &[]);
         wait_until("stale leader killed", || leader.try_wait().unwrap().is_some()).await;
         wait_until("stale child killed", || !alive(grandchild)).await;
         assert_eq!(spawn_count(&d.dir), 0);
+        drop(d);
+
+        // The same command line under another start time is a reused pid: left alone.
+        let dir = unique_dir("ocstale3");
+        std::fs::create_dir_all(dir.join("home")).unwrap();
+        std::fs::create_dir_all(dir.join("stale")).unwrap();
+        let stale = dir.join("stale").join("opencode");
+        write_script(&stale, "#!/bin/sh\nsleep 600 &\nwait\n");
+        let mut reused = std::process::Command::new(&stale).args(["serve", "--port", "1"]).process_group(0).spawn().unwrap();
+        let _guard = KillGroup(reused.id() as i32);
+        std::fs::write(dir.join("home").join(OPENCODE_PID_FILE), format!("{} {}\n", reused.id(), start_time_of(reused.id()) + 1)).unwrap();
+        let d = start_opencode(dir, "text", false, &[]);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(reused.try_wait().unwrap().is_none(), "a process with another start time was killed");
+        drop(d);
+    }
+
+    /// Field 22 of `/proc/<pid>/stat`.
+    fn start_time_of(pid: u32) -> u64 {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
+        stat.rsplit(") ").next().unwrap().split_whitespace().nth(19).unwrap().parse().unwrap()
     }
 
     #[tokio::test]
@@ -5222,7 +5260,8 @@ FAKE_OPENCODE_ARGS="$*" FAKE_OPENCODE_SCENARIO='@SCENARIO@' FAKE_OPENCODE_LOG="$
         chat(&mut ws, &d.dir.join("work"), "build", "hi").await;
         let text = read(&d.dir, "opencode-config");
         let config: Value = serde_json::from_str(&text).unwrap_or_else(|e| panic!("{e}: {text}"));
-        assert_eq!(config["permission"], json!({ "bash": "ask", "edit": "ask", "write": "ask", "webfetch": "ask" }));
+        assert_eq!(config["permission"], json!({ "bash": "ask", "edit": "ask", "write": "ask", "webfetch": "ask", "read": "ask", "external_directory": "deny" }));
+        assert_eq!(config["agent"]["build"]["permission"], config["permission"], "a project config cannot loosen the build agent");
         assert_eq!(config["agent"]["plan"]["permission"]["edit"], "deny");
         assert_eq!(config["agent"]["plan"]["permission"]["write"], "deny");
         let key_file = d.dir.join("home").join("opencode-zilong.key");
@@ -5343,5 +5382,124 @@ FAKE_OPENCODE_ARGS="$*" FAKE_OPENCODE_SCENARIO='@SCENARIO@' FAKE_OPENCODE_LOG="$
         assert_eq!(hits(&d.dir, "POST", "/session/ses_1/prompt_async").len(), 1, "the stored id is used");
         assert!(hits(&d.dir, "POST", "/session").is_empty());
         assert_eq!(spawn_count(&d.dir), 2, "one server per daemon run");
+    }
+
+    // ------------------------------------------------------------------
+    // Review fixes: cold-start cancel, failed replies, secrets, password check, timeouts
+    // ------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn opencode_cancel_during_the_cold_start_ends_the_turn_before_any_prompt() {
+        let d = start_opencode(unique_dir("occold"), "slow_connect", false, &[("PASEO_OPENCODE_KEEP_WARM", "false")]);
+        let mut ws = connect(d.port).await;
+        hello(&mut ws, None).await;
+        let agent = new_agent(&mut ws, &d.dir.join("work"), "build", "plain").await;
+        wait_until("the server was spawned", || spawn_count(&d.dir) == 1).await;
+        send(&mut ws, session(json!({ "type": "cancel_agent_request", "requestId": "c1", "agentId": agent }))).await;
+        assert_eq!(end_of_turn(&mut ws, &agent).await["type"], "turn_canceled");
+        assert!(prompt_bodies(&d.dir).is_empty(), "the canceled prompt was never sent");
+    }
+
+    #[tokio::test]
+    async fn opencode_a_permission_reply_that_keeps_failing_fails_the_turn() {
+        for mode in ["build", "bypassPermissions"] {
+            let d = start_opencode(unique_dir(&format!("ocreplyfail{mode}")), "reply_fails", false, &[]);
+            let mut ws = connect(d.port).await;
+            hello(&mut ws, None).await;
+            let agent = new_agent(&mut ws, &d.dir.join("work"), mode, "plain").await;
+            if mode == "build" {
+                let request = wait_for_permission(&mut ws, &agent).await;
+                answer_permission(&mut ws, &agent, request["id"].as_str().unwrap(), "allow").await;
+            }
+            let end = end_of_turn(&mut ws, &agent).await;
+            assert_eq!(end["type"], "turn_failed", "{mode}: {end}");
+            assert!(end["error"].as_str().unwrap().contains("could not answer a permission request"), "{mode}: {end}");
+            assert_eq!(hits(&d.dir, "POST", "/permission/per_ses_1_1/reply").len(), 2, "{mode}: tried, then once more");
+            assert_eq!(hits(&d.dir, "POST", "/session/ses_1/abort").len(), 1, "{mode}: the session is aborted");
+        }
+    }
+
+    #[tokio::test]
+    async fn opencode_external_directory_is_asked_outside_bypass() {
+        let d = start_opencode(unique_dir("ocextask"), "permission_secret", false, &[]);
+        let mut ws = connect(d.port).await;
+        hello(&mut ws, None).await;
+        let agent = new_agent(&mut ws, &d.dir.join("work"), "build", "go").await;
+        let request = wait_for_permission(&mut ws, &agent).await;
+        assert_eq!(request["name"], "external_directory", "{request}");
+        answer_permission(&mut ws, &agent, request["id"].as_str().unwrap(), "deny").await;
+        let frames = turn_frames(&mut ws, &agent).await;
+        assert!(permission_requests(&frames, &agent).is_empty(), "the secret reads are still rejected without a prompt");
+        for i in 0..3 {
+            let replies = hits(&d.dir, "POST", &format!("/permission/per_ses_1_s{i}/reply"));
+            assert_eq!(replies.len(), 1, "request {i}");
+            assert_eq!(replies[0]["body"]["reply"], "reject", "request {i}");
+        }
+    }
+
+    #[tokio::test]
+    async fn opencode_server_that_ignores_the_password_is_not_used() {
+        let d = start_opencode(unique_dir("ocnoauth"), "no_auth", false, &[("PASEO_OPENCODE_KEEP_WARM", "false")]);
+        let mut ws = connect(d.port).await;
+        hello(&mut ws, None).await;
+        let (_, end) = chat(&mut ws, &d.dir.join("work"), "build", "hi").await;
+        assert_eq!(end["type"], "turn_failed", "{end}");
+        assert!(end["error"].as_str().unwrap().contains("without the password"), "{end}");
+        let pid = pid_in(&d.dir, "opencode-pid").unwrap();
+        wait_until("the server was stopped", || !alive(pid)).await;
+        assert!(requests(&d.dir).iter().all(|r| r["auth"] == false), "the password was never sent");
+        assert_eq!(spawn_count(&d.dir), 1);
+    }
+
+    #[tokio::test]
+    async fn opencode_key_file_goes_with_the_server_and_returns_with_the_next_one() {
+        let env = [("PASEO_ZILONG_MCP_URL", "http://127.0.0.1:9/mcp"), ("PASEO_ZILONG_API_KEY", "dummy-zilong-key"), ("PASEO_OPENCODE_KEEP_WARM", "false"), ("PASEO_OPENCODE_IDLE_SECS", "1")];
+        let d = start_opencode(unique_dir("ockeyfile"), "text", false, &env);
+        let mut ws = connect(d.port).await;
+        hello(&mut ws, None).await;
+        let (agent, _) = chat(&mut ws, &d.dir.join("work"), "build", "hi").await;
+        let key_file = d.dir.join("home").join("opencode-zilong.key");
+        assert!(key_file.exists());
+        wait_until("the key file is removed with the idle server", || !key_file.exists()).await;
+        say(&mut ws, &agent, "again").await;
+        assert_eq!(end_of_turn(&mut ws, &agent).await["type"], "turn_completed");
+        assert_eq!(std::fs::read_to_string(&key_file).unwrap(), "dummy-zilong-key", "rewritten for the next server");
+    }
+
+    #[tokio::test]
+    async fn opencode_dead_event_stream_fails_the_turn_and_stops_the_server() {
+        let d = start_opencode(unique_dir("ocdead"), "dead_stream", false, &[("PASEO_OPENCODE_TEST_TIMEOUTS", "1500"), ("PASEO_OPENCODE_KEEP_WARM", "false")]);
+        let mut ws = connect(d.port).await;
+        hello(&mut ws, None).await;
+        let (_, end) = chat(&mut ws, &d.dir.join("work"), "build", "go").await;
+        assert_eq!(end["type"], "turn_failed", "{end}");
+        assert!(end["error"].as_str().unwrap().contains("lost the connection"), "{end}");
+        let pid = pid_in(&d.dir, "opencode-pid").unwrap();
+        wait_until("the server was stopped", || !alive(pid)).await;
+    }
+
+    #[tokio::test]
+    async fn opencode_abort_that_never_ends_the_turn_is_ended_after_the_fallback() {
+        let d = start_opencode(unique_dir("ocabortwait"), "abort_hangs", false, &[("PASEO_OPENCODE_TEST_TIMEOUTS", "1000")]);
+        let mut ws = connect(d.port).await;
+        hello(&mut ws, None).await;
+        let agent = new_agent(&mut ws, &d.dir.join("work"), "build", "go").await;
+        wait_until("the prompt went out", || prompt_bodies(&d.dir).len() == 1).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let asked = Instant::now();
+        send(&mut ws, session(json!({ "type": "cancel_agent_request", "requestId": "c1", "agentId": agent }))).await;
+        assert_eq!(end_of_turn(&mut ws, &agent).await["type"], "turn_canceled");
+        assert!(asked.elapsed() >= Duration::from_millis(900), "ended by the fallback, not at once: {:?}", asked.elapsed());
+        assert_eq!(hits(&d.dir, "POST", "/session/ses_1/abort").len(), 1);
+    }
+
+    #[tokio::test]
+    async fn opencode_silent_turn_is_failed_by_the_stall_watchdog() {
+        let d = start_opencode(unique_dir("ocstall"), "stall", false, &[("PASEO_STALL_SECS", "1"), ("PASEO_RETRY_MAX", "1"), ("PASEO_RETRY_BASE_SECS", "1")]);
+        let mut ws = connect(d.port).await;
+        hello(&mut ws, None).await;
+        let (_, end) = chat(&mut ws, &d.dir.join("work"), "build", "go").await;
+        assert_eq!(end["type"], "turn_failed", "{end}");
+        assert!(end["error"].as_str().unwrap().contains("no output for"), "{end}");
     }
 }

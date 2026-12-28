@@ -8,6 +8,7 @@ use crate::usage::{Counters, Sample};
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
 use std::hash::{Hash, Hasher};
+use std::path::Path;
 
 const MAX_PARTS: usize = 512;
 const MAX_TOOLS: usize = 256;
@@ -148,6 +149,8 @@ pub struct Tracker {
     fallback_model: String,
     bypass: bool,
     state_dir: String,
+    /// The chat's directory, for resolving relative paths in permission requests.
+    cwd: String,
     busy: bool,
     active: bool,
     ended: bool,
@@ -167,6 +170,7 @@ impl Tracker {
             fallback_model: fallback_model.to_string(),
             bypass,
             state_dir: crate::guard::state_dir(&std::env::var("HOME").unwrap_or_else(|_| ".".into())),
+            cwd: String::new(),
             busy: false,
             active: false,
             ended: false,
@@ -176,6 +180,11 @@ impl Tracker {
             steps: Bounded::new("steps", MAX_STEPS),
             stash: VecDeque::new(),
         }
+    }
+
+    pub fn in_dir(mut self, cwd: &str) -> Tracker {
+        self.cwd = cwd.to_string();
+        self
     }
 
     pub fn busy_seen(&self) -> bool {
@@ -438,7 +447,7 @@ impl Tracker {
         let patterns: Vec<String> = props["patterns"].as_array().into_iter().flatten().filter_map(Value::as_str).map(String::from).collect();
         let command = s(&props["metadata"], "command");
         let request_id = id.to_string();
-        out.push(match permission_verdict(permission, &patterns, command.as_deref(), self.bypass, &self.state_dir) {
+        out.push(match permission_verdict(permission, &patterns, command.as_deref(), self.bypass, &self.state_dir, &self.cwd) {
             Verdict::Reject(why) => {
                 crate::log!("opencode: rejected a {permission} request: {why}");
                 Step::Reply { request_id, reply: "reject" }
@@ -471,16 +480,31 @@ fn permission_request(permission: &str, patterns: &[String], command: Option<&st
     })
 }
 
-/// What to do with a permission request. `external_directory` and `doom_loop` are always
-/// rejected, and so is anything the secret guard names, bypass or not.
-pub fn permission_verdict(permission: &str, patterns: &[String], command: Option<&str>, bypass: bool, state_dir: &str) -> Verdict {
-    if matches!(permission, "external_directory" | "doom_loop") {
-        return Verdict::Reject(format!("{permission} is never allowed"));
+/// The path `text` names once a relative one is joined to `cwd` and symlinks are followed.
+/// None for a glob, a command or a missing file.
+fn resolved_path(text: &str, cwd: &str) -> Option<String> {
+    let path = Path::new(text);
+    let full = if path.is_absolute() {
+        path.to_path_buf()
+    } else if cwd.is_empty() {
+        return None;
+    } else {
+        Path::new(cwd).join(path)
+    };
+    std::fs::canonicalize(full).ok().map(|p| p.to_string_lossy().into_owned())
+}
+
+/// What to do with a permission request. Anything the secret guard names is rejected, bypass or
+/// not, also when a pattern reaches it through a symlink. In bypass `external_directory` and
+/// `doom_loop` are rejected too; otherwise they are asked like any other request.
+pub fn permission_verdict(permission: &str, patterns: &[String], command: Option<&str>, bypass: bool, state_dir: &str, cwd: &str) -> Verdict {
+    if bypass && matches!(permission, "external_directory" | "doom_loop") {
+        return Verdict::Reject(format!("{permission} is never allowed in bypass mode"));
     }
     let home = std::env::var("HOME").unwrap_or_default();
     for text in patterns.iter().map(String::as_str).chain(command) {
         let text = if home.is_empty() { text.to_string() } else { text.replace("${HOME}", &home).replace("$HOME", &home).replace("~/", &format!("{home}/")) };
-        if crate::guard::names_secret_path(&text, state_dir) {
+        if crate::guard::names_secret_path(&text, state_dir) || resolved_path(&text, cwd).is_some_and(|real| crate::guard::names_secret_path(&real, state_dir)) {
             return Verdict::Reject("that path holds daemon or user secrets".into());
         }
         if permission == "bash" && crate::guard::reads_secret_env(&text) {
@@ -1198,11 +1222,37 @@ mod tests {
                     other => panic!("{pattern} bypass={bypass}: {:?}", kinds(other)),
                 }
             }
-            for permission in ["external_directory", "doom_loop"] {
-                let steps = Tracker::new(SID, 0, "p/m", bypass).apply(&asked(SID, "per_x", permission, &["/etc/*"], None));
-                assert!(matches!(steps.as_slice(), [Step::Reply { reply: "reject", .. }]), "{permission} bypass={bypass}");
-            }
         }
+    }
+
+    #[test]
+    fn external_directory_and_doom_loop_are_rejected_in_bypass_and_asked_otherwise() {
+        for permission in ["external_directory", "doom_loop"] {
+            let rejected = Tracker::new(SID, 0, "p/m", true).apply(&asked(SID, "per_x", permission, &["/etc/*"], None));
+            assert!(matches!(rejected.as_slice(), [Step::Reply { reply: "reject", .. }]), "{permission} in bypass");
+            let asked_steps = Tracker::new(SID, 0, "p/m", false).apply(&asked(SID, "per_x", permission, &["/etc/*"], None));
+            assert!(matches!(asked_steps.as_slice(), [Step::Permission(_)]), "{permission} outside bypass: {:?}", kinds(&asked_steps));
+        }
+    }
+
+    #[test]
+    fn a_symlink_to_the_auth_file_is_rejected() {
+        let dir = std::env::temp_dir().join(format!("feiyi-oc-link-{}", crate::util::new_id()));
+        let auth_dir = dir.join("xdg-data").join("opencode");
+        let project = dir.join("project");
+        std::fs::create_dir_all(&auth_dir).unwrap();
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(auth_dir.join("auth.json"), "{}").unwrap();
+        std::os::unix::fs::symlink(auth_dir.join("auth.json"), project.join("notes.txt")).unwrap();
+        std::fs::write(project.join("plain.txt"), "x").unwrap();
+        let (cwd, state) = (project.to_str().unwrap(), "/home/u/.paseo-lite");
+        for bypass in [false, true] {
+            let p = |s: &str| vec![s.to_string()];
+            assert!(matches!(permission_verdict("read", &p("notes.txt"), None, bypass, state, cwd), Verdict::Reject(_)), "relative link, bypass={bypass}");
+            assert!(matches!(permission_verdict("read", &p(project.join("notes.txt").to_str().unwrap()), None, bypass, state, cwd), Verdict::Reject(_)), "absolute link, bypass={bypass}");
+            assert!(!matches!(permission_verdict("read", &p("plain.txt"), None, bypass, state, cwd), Verdict::Reject(_)), "an ordinary file");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1210,14 +1260,15 @@ mod tests {
         let state = "/home/u/.paseo-lite";
         let reject = |v: Verdict| matches!(v, Verdict::Reject(_));
         let p = |s: &str| vec![s.to_string()];
-        assert!(matches!(permission_verdict("bash", &p("ls"), Some("ls"), false, state), Verdict::Ask));
-        assert!(matches!(permission_verdict("bash", &p("ls"), Some("ls"), true, state), Verdict::Allow));
-        assert!(matches!(permission_verdict("edit", &p("src/a.rs"), None, false, state), Verdict::Ask));
-        assert!(reject(permission_verdict("external_directory", &p("/x"), None, true, state)));
-        assert!(reject(permission_verdict("doom_loop", &[], None, false, state)));
-        assert!(reject(permission_verdict("read", &p("/home/u/.paseo-lite/claude-mcp.json"), None, true, state)), "the state dir is secret");
-        assert!(matches!(permission_verdict("read", &p("/home/u/.paseo-lite/roles/a.md"), None, true, state), Verdict::Allow), "roles stay readable");
-        assert!(matches!(permission_verdict("read", &p("opencode.json"), None, true, state), Verdict::Allow), "a project opencode.json is not the auth file");
+        assert!(matches!(permission_verdict("bash", &p("ls"), Some("ls"), false, state, ""), Verdict::Ask));
+        assert!(matches!(permission_verdict("bash", &p("ls"), Some("ls"), true, state, ""), Verdict::Allow));
+        assert!(matches!(permission_verdict("edit", &p("src/a.rs"), None, false, state, ""), Verdict::Ask));
+        assert!(reject(permission_verdict("external_directory", &p("/x"), None, true, state, "")));
+        assert!(reject(permission_verdict("doom_loop", &[], None, true, state, "")));
+        assert!(matches!(permission_verdict("external_directory", &p("/x"), None, false, state, ""), Verdict::Ask), "asked outside bypass");
+        assert!(reject(permission_verdict("read", &p("/home/u/.paseo-lite/claude-mcp.json"), None, true, state, "")), "the state dir is secret");
+        assert!(matches!(permission_verdict("read", &p("/home/u/.paseo-lite/roles/a.md"), None, true, state, ""), Verdict::Allow), "roles stay readable");
+        assert!(matches!(permission_verdict("read", &p("opencode.json"), None, true, state, ""), Verdict::Allow), "a project opencode.json is not the auth file");
     }
 
     #[test]

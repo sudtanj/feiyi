@@ -326,10 +326,17 @@ variables.
 
 ## OpenCode security
 
-- Permissions: `OPENCODE_CONFIG_CONTENT` sets `ask` for bash, edit, write and webfetch. The plan mode is read-only. Bypass
-  answers `once` for a chat that is in bypass mode and never answers `external_directory` or `doom_loop`. Every request,
-  bypass included, is string-matched against the secret-path and secret-variable rules and rejected on a match. This is
-  matching on text, not a sandbox. A guard plugin for OpenCode is not built yet.
+- Permissions: `OPENCODE_CONFIG_CONTENT` sets `ask` for bash, edit, write, webfetch and read, and `deny` for
+  `external_directory`, for the top level and for the `build` and `plan` agents. The plan mode is read-only. Bypass
+  answers `once` for a chat that is in bypass mode and rejects `external_directory` and `doom_loop`; in other modes both
+  are asked like any request. Every request, bypass included, is string-matched against the secret-path and
+  secret-variable rules and rejected on a match; a path in a request is also resolved against the chat's directory, so a
+  symlink to `auth.json` is caught. This is matching on text, not a sandbox. A guard plugin for OpenCode is not built yet.
+- A project's own `opencode.json` is merged by OpenCode and feiyi cannot switch that off (the documented config options
+  have no such switch). The per-agent permissions above stop it from loosening the defaults, but it can still add MCP
+  servers, plugins and agents. Do not point OpenCode chats at a repository you do not trust.
+- The key file for zilong-router is written before each server start and removed when the server stops. Before it uses
+  the password, feiyi sends one request without it and requires a 401; any other answer kills the server and fails the turn.
 - The child gets an allowlist of environment variables (`PATH`, `HOME`, `LANG`, `LC_*`, `TERM`, `TMPDIR`, `XDG_*`, `USER`, `SHELL`,
   proxy and CA variables, `GH_TOKEN`) plus a random per-launch `OPENCODE_SERVER_PASSWORD`, the config and `OPENCODE_DISABLE_AUTOUPDATE=1`.
   Provider keys such as `ANTHROPIC_API_KEY` are not passed; log in with `opencode auth login`.

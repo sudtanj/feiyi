@@ -8,12 +8,20 @@ Type=simple
 ExecStart=%h/.local/bin/feiyi
 Restart=on-failure
 RestartSec=3
-# Keep the daemon itself small on tiny VMs; agent children are not limited here.
+# Children share the unit's cgroup, so this limit also throttles agent CLIs (claude, codex, opencode, agy).
+# Raise it or remove it when agents are slow; it is a throttle, not a kill.
 MemoryHigh=64M
 Nice=5
 # A user unit has a short PATH. Point it at OpenCode when it is not in a system directory:
 #Environment=PATH=%h/.local/bin:%h/.npm-global/bin:/usr/local/bin:/usr/bin:/bin
 #Environment=PASEO_OPENCODE_BIN=%h/.opencode/bin/opencode
+# Antigravity: a user unit needs the agy path too, and the HOME that ran `agy login`.
+#Environment=PASEO_ANTIGRAVITY_BIN=%h/.local/bin/agy
+#Environment=PASEO_ANTIGRAVITY_KEEP_WARM=false
+#Environment=PASEO_ANTIGRAVITY_IDLE_SECS=120
+#Environment=PASEO_ANTIGRAVITY_MAX_ACTIVE=1
+# Hosts without a keyring:
+#Environment=AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1
 
 [Install]
 WantedBy=default.target

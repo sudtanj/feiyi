@@ -4,7 +4,7 @@
 
 A lightweight Rust daemon for the [Paseo](https://github.com/getpaseo/paseo) app: a rewrite of the
 Paseo daemon for low-spec machines (small VMs, Raspberry Pi, free-tier cloud instances). It runs
-**Claude Code**, **Codex** and **OpenCode** agents across all your projects from a single process, and reuses Paseo's
+**Claude Code**, **Codex**, **OpenCode** and **Antigravity** agents across all your projects from a single process, and reuses Paseo's
 **end-to-end encrypted relay**, so you can pair it with the Paseo apps exactly like the Node daemon.
 
 *The name:* Fei Yi (费祎), chancellor of Shu Han, was known for clearing heaps of state business quickly
@@ -22,8 +22,9 @@ history and pairing carry over without changes.
 | Daemon runtime | Node.js, multi-package | one static Rust binary, single-threaded tokio runtime |
 | Codex | one `codex app-server` **per agent**, plus throwaway ones for model listing | **one shared** `codex app-server` for every agent in every project; threads are routed by `threadId`, each with its own `cwd`; the model list is cached on disk |
 | OpenCode | – | **one shared** `opencode serve` on 127.0.0.1 for every agent in every project, one SSE stream, the project directory sent with every request; the model list is cached on disk |
+| Antigravity | – | **one** `agy acp` process (Antigravity CLI) speaking ACP over stdio, one session per chat, started on demand (keep-warm is off by default) and stopped after 120 s idle. With one slot, a turn for a chat in a different directory restarts the process first |
 | Claude Code | one long-lived `claude` child per agent | **one shared** `claude` process (more when the machine allows, see below); a process is bound to one session and `cwd`, so switching agents replaces it (`--resume`) |
-| One CLI at a time | both run freely | only one CLI has a process at any time. All turns from every project and both providers share one FIFO queue. The active CLI stays warm (pre-started at launch for the last used provider). When the next queued turn needs the other CLI, it waits for running turns to finish, the active CLI is shut down, and the other one cold-starts and stays warm until the next switch. Codex model listing never starts Codex while Claude Code is active. OpenCode model listing starts `opencode serve` only while OpenCode is the active CLI, and its process group is gone before the next CLI starts |
+| One CLI at a time | both run freely | only one CLI has a process at any time. All turns from every project and every provider share one FIFO queue. The active CLI stays warm (pre-started at launch for the last used provider). When the next queued turn needs the other CLI, it waits for running turns to finish, the active CLI is shut down, and the other one cold-starts and stays warm until the next switch. Codex model listing never starts Codex while Claude Code is active. OpenCode model listing starts `opencode serve` only while OpenCode is the active CLI, and its process group is gone before the next CLI starts. Shutdown also kills the `agy acp` process group |
 | Queued messages | each waits for its own turn | messages sent to a chat while it is busy are combined into **one** turn when the current one finishes (same conversation, one round trip, the context is sent once). Each still shows as its own bubble; slash commands always run on their own |
 | Agents at once | each agent runs freely | `auto` by default: it starts at the ceiling below and drops one turn at a time when pressure builds up, then adds one back, queue or not, once the machine has stayed calm for `PASEO_AUTO_STABLE_SECS` (memory stalls under 5%, low CPU pressure, little CPU throttling, room for every unused slot plus one more agent (memory plus the 128 MB reserve, and processes), held for the whole window, where memory held by warm idle Claude processes counts as room); when growing relied on that memory and a turn is waiting, one idle process is released before it starts (if its context is past half the auto-compact thresholds and memory is not critical, it is compacted first, while the prompt cache is warm, and released when that turn ends). A slot is dropped only under real shortage (free memory short of one agent plus the reserve, CPU pressure or throttling, few pids left, or memory stalls of 25% or more), not on a stall blip of 10-25% with free memory; those still pause warm-ups. Running turns are never stopped, and spare warm processes are released. In Docker every figure is the container's: the cgroup memory limit (`--memory`, `memory.high`), CPU quota (`--cpus`, `--cpuset-cpus`), pids limit (`--pids-limit`) and the container's own pressure, re-read every minute so `docker update` applies live. The ceiling is the smallest of: what the memory limit (less 128 MB for the daemon) fits at `PASEO_AGENT_MB` per agent, twice the CPU count, what the pids limit fits at 64 pids per agent, and `PASEO_AUTO_MAX_AGENTS`; on a 1 GB VM set up with zram swap, `PASEO_AGENT_MB=135` and a 320-pids limit that is four. A number in `PASEO_CLAUDE_MAX_LIVE` / `PASEO_CODEX_MAX_ACTIVE` fixes the cap instead |
 | Staying in control | – | the daemon keeps the room to step in: agents get an OOM score above the daemon's own (Docker's `--oom-score-adj` is shared by the whole container), so the kernel kills an agent first; when the container is nearly out of memory or pids, the limit drops at once and every idle `claude` process is stopped (fixed caps included); warm-ups wait while the machine is strained |
@@ -35,7 +36,7 @@ history and pairing carry over without changes.
 | MCP servers | per agent, per provider | one [zilong-router](https://github.com/sudtanj/zilong-router) MCP gateway (`PASEO_ZILONG_MCP_URL`) for every Claude Code and Codex agent, see [MCP: zilong-router](#mcp-zilong-router), plus the built-in `feiyi` debug MCP server (see [MCP: feiyi](#mcp-feiyi)); Paseo's own agent-control MCP server is not provided. OpenCode gets zilong-router only, through `OPENCODE_CONFIG_CONTENT` with the key as a `{file:}` reference to a 0600 file in the state directory; it does not get the `feiyi` debug server, and servers added in the app are not passed to it |
 | Projects | — | a project is just a directory; adding one costs no process and no memory until an agent runs a turn |
 
-Idle cost is the daemon plus one warm process of the active CLI (`claude`, `codex app-server` or `opencode serve`). Set `PASEO_CODEX_KEEP_WARM=0` / `PASEO_OPENCODE_KEEP_WARM=0` / `PASEO_CLAUDE_KEEP_WARM=0` to start them on demand and release them after `PASEO_CODEX_IDLE_SECS` / `PASEO_OPENCODE_IDLE_SECS` / `PASEO_CLAUDE_IDLE_SECS` instead. The memory of `opencode serve` has not been measured yet.
+Idle cost is the daemon plus one warm process of the active CLI (`claude`, `codex app-server`, `opencode serve` or `agy acp`). Set `PASEO_CODEX_KEEP_WARM=0` / `PASEO_OPENCODE_KEEP_WARM=0` / `PASEO_CLAUDE_KEEP_WARM=0` to start them on demand and release them after `PASEO_CODEX_IDLE_SECS` / `PASEO_OPENCODE_IDLE_SECS` / `PASEO_CLAUDE_IDLE_SECS` instead. The memory of `opencode serve` has not been measured yet. `agy acp` is not kept warm by default (`PASEO_ANTIGRAVITY_KEEP_WARM`), stops after `PASEO_ANTIGRAVITY_IDLE_SECS`. Its RSS is (not yet measured; see docs/plans/antigravity-provider/release-gate.md).
 
 <!-- bench:summary -->
 On a simulated GCP e2-micro (free tier) the daemon is listening 0.52 s after start and idles at 9.5 MiB RSS; a follow-up turn takes 0.81 s end to end, and 6 chats at once, 3 turns each finish in 16.44 s with the daemon peaking at 9.6 MiB RSS (0 errors; see [Benchmark](#benchmark)).
@@ -220,8 +221,8 @@ feiyi pair               # print the pairing link again
 PASEO_LISTEN=0.0.0.0:6768 PASEO_PASSWORD=secret feiyi
 ```
 
-`claude`, `codex` and/or `opencode` must be on `PATH` and already logged in. To use other binaries, set
-`PASEO_CLAUDE_BIN` / `PASEO_CODEX_BIN` / `PASEO_OPENCODE_BIN`.
+`claude`, `codex`, `opencode` and/or `agy` must be on `PATH` and already logged in. To use other binaries, set
+`PASEO_CLAUDE_BIN` / `PASEO_CODEX_BIN` / `PASEO_OPENCODE_BIN` / `PASEO_ANTIGRAVITY_BIN`.
 
 To install OpenCode, run `npm i -g opencode-ai` or `curl -fsSL https://opencode.ai/install | bash`, then
 `opencode auth login` once on the machine. feiyi never stores provider keys and never reads OpenCode's data
@@ -229,6 +230,15 @@ directory (it holds transcripts and provider keys in plain text); the daemon onl
 list. A systemd user unit has a short `PATH`: set `Environment=PATH=...` or `Environment=PASEO_OPENCODE_BIN=/abs/path/opencode`
 (see `contrib/feiyi.service`). In Docker, add the binary by bind mount or a derived image and keep `auth.json` on a volume.
 `opencode serve` starts more threads and processes than the other CLIs; with `--pids-limit` use at least 256 until measured.
+
+To install Antigravity, run `curl -fsSL https://antigravity.google/cli/install.sh | bash`, then `agy login --no-browser`
+once, as the user that runs feiyi. The version floor is 1.5.1; tested version: none yet. For an API key instead of a
+login, set `GEMINI_API_KEY` in feiyi's environment and `modelProvider: gemini` in `~/.gemini/antigravity-cli/settings.json`.
+On a host without a keyring, set `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1` before you run `agy login` and in feiyi's
+environment, so both read the same token file. Under systemd the unit's `HOME` must belong to the account that ran
+`agy login`; `DBUS_SESSION_BUS_ADDRESS` passes through when set. feiyi never reads Antigravity's token directory and
+adds its path to the secret-guard list. feiyi sets `AGY_CLI_DISABLE_AUTO_UPDATE=true`, so you upgrade `agy` yourself.
+`agy acp` is a Go binary with many threads; with `--pids-limit` use at least 256 until measured.
 
 | Variable | Default | Meaning |
 |---|---|---|
@@ -358,6 +368,32 @@ variables.
 - OpenCode's own network traffic (providers, sharing) is outside feiyi's control; feiyi only sets `OPENCODE_DISABLE_AUTOUPDATE=1`.
 - Not yet verified against a real install: event and route shapes, the model filter, the permission config keys and the
   server password check.
+
+## Antigravity security
+
+- Permissions: the chat's mode maps to `agy`'s `default`, `accept-edits` and `plan` through `session/set_mode`. Bypass
+  answers every permission request with allow, after the secret-guard verdict. In the other modes a request that names a
+  path outside the project is always asked, never auto-allowed.
+- The guard is best effort. `agy` runs reads, and some other tools, without sending a permission request, so feiyi
+  never sees them: a read of a secret file is not blocked. This is matching on text for the requests that do arrive, not a
+  sandbox. For real isolation run `agy` under bwrap or as a separate user.
+- The child gets an allowlist of environment variables (`PATH`, `HOME`, `LANG`, `LC_*`, `TERM`, `TMPDIR`, `XDG_*`, `USER`,
+  `SHELL`, proxy and CA variables, `GH_TOKEN`), `GEMINI_API_KEY`, `AGY_ADC_AUTH`, `AGY_CLI_FORCE_FILE_TOKEN_STORAGE` and
+  `DBUS_SESSION_BUS_ADDRESS` when the daemon has them, and `AGY_CLI_DISABLE_AUTO_UPDATE=true`. Other provider keys such as
+  `ANTHROPIC_API_KEY` are not passed.
+- zilong-router is passed through `mcpServers` when its URL and key are set and `agy` advertises HTTP MCP. The key goes to
+  the process's stdin and is not logged. The `feiyi` debug server is not passed.
+
+## What Antigravity lacks
+
+- No waiting out usage limits, no auto-compact, no reasoning-effort picker, no slash commands, no image attachments (the
+  text arrives with a note), no `feiyi` debug MCP server, no company roles or sub-agents, no Token Saver RTK.
+- The model picker stays empty until the first Antigravity chat.
+- `PASEO_AGENT_MB` is a capacity estimate only. The idle kill is the only memory control; an exit 137 reads "probably out of
+  memory".
+- Not yet verified against a real install: the ACP message shapes, usage fields, the model list location, session reload, the
+  token file path and which tools run without a permission request. The list is in
+  `docs/plans/antigravity-provider/release-gate.md`.
 
 ## MCP: feiyi
 

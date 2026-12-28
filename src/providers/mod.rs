@@ -4,6 +4,7 @@
 pub mod claude;
 pub mod claude_stream;
 pub mod codex;
+pub mod opencode;
 pub mod opencode_events;
 pub mod opencode_http;
 pub mod tools;

@@ -28,7 +28,7 @@ use tokio::sync::{mpsc, oneshot};
 /// Supported protocol revisions, newest first (the default).
 const PROTOCOL_VERSIONS: [&str; 3] = ["2025-06-18", "2025-03-26", "2024-11-05"];
 
-const INSTRUCTIONS: &str = "Inspect the feiyi daemon that runs this agent: its status, capacity and memory (daemon_status), agents and their queues (list_agents, agent_timeline), the claude/codex processes (agent_processes), its recent log (daemon_logs) and projects (list_projects). `outline` lists a source file's declarations with line ranges: use it before reading a long file. Use `graph_query` (then `graph_impact`, `graph_path`, `graph_report`) before Grep or Read when exploring code: it returns the callers, callees and imports around a symbol or file from a code graph, within a character budget. `remember` saves a note to a company role's memory. `rpc` sends one app-protocol request as the Paseo app would and can change state.";
+const INSTRUCTIONS: &str = "Inspect the feiyi daemon that runs this agent: its status, capacity and memory (daemon_status), agents and their queues (list_agents, agent_timeline), the claude and codex processes and the OpenCode server (agent_processes), its recent log (daemon_logs) and projects (list_projects). `outline` lists a source file's declarations with line ranges: use it before reading a long file. Use `graph_query` (then `graph_impact`, `graph_path`, `graph_report`) before Grep or Read when exploring code: it returns the callers, callees and imports around a symbol or file from a code graph, within a character budget. `remember` saves a note to a company role's memory. `rpc` sends one app-protocol request as the Paseo app would and can change state.";
 
 /// How long a manager-backed tool waits for the manager.
 const MANAGER_WAIT: Duration = Duration::from_secs(15);
@@ -146,7 +146,7 @@ fn tools() -> Vec<Value> {
         tool("daemon_status", "feiyi daemon status: version, pid, uptime, config (secrets redacted), turn capacity (limit, running, queued, ceiling and what bounds it, last grow/shrink decision), cgroup memory/swap/pids, memory and CPU pressure (PSI), load average, daemon RSS.", json!({}), &[], true),
         tool("list_agents", "All agents the daemon knows (most recently updated first): id, provider, title, cwd, status, active turn, whether it holds a CLI slot or waits in the queue, queued follow-up messages, retry/usage-limit state, last activity and error, pending permission requests.", json!({ "includeArchived": { "type": "boolean", "description": "Include archived agents (default false)." }, "limit": { "type": "integer", "minimum": 1, "maximum": 500, "description": "Most recently updated agents to return (default 20)." } }), &[], true),
         tool("agent_timeline", "Recent timeline rows of one agent (user messages, assistant text, reasoning, tool calls, notifications), oldest first, long text cut to ~2000 chars.", json!({ "agentId": { "type": "string", "description": "Agent id, a unique id prefix (4+ chars) or the exact title." }, "limit": { "type": "integer", "description": "Rows from the end (default 50, max 500).", "minimum": 1, "maximum": 500 } }), &["agentId"], true),
-        tool("agent_processes", "Provider child processes: each live `claude` process (agent id, pid, busy, holding background sub-agents, idle time, RSS/swap from /proc and its descendant processes), prompts waiting for a Claude slot, and the shared `codex app-server` (pid, active turns, memory), plus the daemon's own memory.", json!({}), &[], true),
+        tool("agent_processes", "Provider child processes: each live `claude` process (agent id, pid, busy, holding background sub-agents, idle time, RSS/swap from /proc and its descendant processes), prompts waiting for a Claude slot, the shared `codex app-server` (pid, active turns, memory) and the shared `opencode serve` (pid, port, event stream, active turns, memory, descendants, open files), plus the daemon's own memory.", json!({}), &[], true),
         tool("daemon_logs", "Recent daemon log lines (info and warnings since start; the last 2000 are kept, long lines cut), oldest first.", json!({ "lines": { "type": "integer", "description": "How many lines from the end (default 200, max 2000).", "minimum": 1, "maximum": 2000 }, "filter": { "type": "string", "description": "Only lines containing this text (case-insensitive)." }, "client": { "type": "boolean", "description": "Read the PWA connection events (kept apart, last 300) instead of the daemon log." } }), &[], true),
         tool("list_projects", "Projects (registered directories) and workspaces as the daemon knows them, with agent counts, plus agent directories that belong to no project.", json!({}), &[], true),
         tool("outline", "Declarations of a source file (functions, types, impls, classes, methods) with their line ranges, nested ones indented: `start-end  signature`. Use it before reading a long file, then Read only the ranges you need with offset/limit. Rust, Python, Go, JS/TS, C/C++, shell.", json!({ "path": { "type": "string", "description": "Absolute path of the file." } }), &["path"], true),
@@ -325,8 +325,13 @@ impl Manager {
         let sent = crate::egress::snapshot();
         let egress: Vec<Value> = sent.iter().take(8).map(|(kind, n, bytes)| json!({ "type": kind, "messages": n, "bytes": bytes })).collect();
         let rpc_errors: Vec<Value> = crate::egress::rpc_failures().into_iter().take(20).map(|(k, n)| json!({ "request": k, "count": n })).collect();
+        let mut warnings: Vec<String> = Vec::new();
+        if opencode_stalled(&self.opencode.debug_status(), self.cfg.stall_timeout) {
+            warnings.push(format!("OpenCode's event stream has been silent for over {} s while a turn is running", self.cfg.stall_timeout.as_secs()));
+        }
         json!({
             "version": env!("CARGO_PKG_VERSION"),
+            "warnings": warnings,
             "pid": std::process::id(),
             "serverId": self.server_id,
             "startedAt": self.started_at,
@@ -369,7 +374,7 @@ impl Manager {
                     "activeTurn": a.active_turn.as_ref().map(|(id, at)| json!({ "turnId": id, "startedAt": at })),
                     "holdsCliSlot": self.running.contains(&r.id),
                     "cliQueuePosition": self.cli_queue.iter().position(|(id, _)| *id == r.id),
-                    "waitingForClaudeSlot": r.provider != "codex" && self.claude.is_waiting(&r.id),
+                    "waitingForClaudeSlot": crate::manager::cli_of(&r.provider) == "claude" && self.claude.is_waiting(&r.id),
                     "queuedMessages": a.queue.len(),
                     "compacting": a.compacting,
                     "attempts": a.attempts,
@@ -422,6 +427,7 @@ impl Manager {
             "cliQueue": queue,
             "claude": self.claude.debug_status(),
             "codex": self.codex.debug_status(),
+            "opencode": self.opencode.debug_status(),
         })
     }
 
@@ -494,6 +500,7 @@ fn redacted_config(cfg: &crate::config::Config) -> Value {
             "subagentPromptSet": cfg.claude_subagent_prompt.is_some(),
         },
         "codex": { "bin": cfg.codex_bin, "maxActive": cfg.codex_max_active.label(), "keepWarm": cfg.codex_keep_warm, "idleSecs": secs(cfg.codex_idle) },
+        "opencode": { "bin": cfg.opencode_bin, "maxActive": cfg.opencode_max_active.label(), "keepWarm": cfg.opencode_keep_warm, "idleSecs": secs(cfg.opencode_idle), "port": cfg.opencode_port },
         "capacity": { "agentMb": cfg.agent_mb, "autoMaxAgents": cfg.auto_max_agents, "autoStableSecs": secs(cfg.auto_stable) },
         "agentPriority": { "nice": cfg.agent_nice, "oomScoreAdj": cfg.agent_oom_score_adj, "lowIo": cfg.agent_low_io },
         "turns": {
@@ -634,6 +641,13 @@ fn descendants(root: u32, children: &HashMap<u32, Vec<(u32, String)>>) -> Vec<Va
     out
 }
 
+/// Whether OpenCode's event stream has been quiet past `limit` while a turn is running.
+/// An unknown last-event time (`null`) never counts.
+fn opencode_stalled(status: &Value, limit: Duration) -> bool {
+    let active = status["activeTurns"].as_array().is_some_and(|turns| !turns.is_empty());
+    active && status.pointer("/sse/lastEventSecs").and_then(Value::as_u64).is_some_and(|secs| secs > limit.as_secs())
+}
+
 /// Adds `/proc` details to the `agent_processes` snapshot.
 fn add_proc_info(mut v: Value) -> Value {
     let children = parent_map();
@@ -648,6 +662,16 @@ fn add_proc_info(mut v: Value) -> Value {
     }
     if let Some(codex) = v.get_mut("codex") {
         enrich(codex);
+    }
+    if let Some(opencode) = v.get_mut("opencode") {
+        enrich(opencode);
+        if let Some(pid) = opencode.get("pid").and_then(Value::as_u64) {
+            let kib = |p: &Value| p["rssKib"].as_u64().unwrap_or(0);
+            let total = kib(&opencode["proc"]) + opencode["descendants"].as_array().map(|d| d.iter().map(kib).sum::<u64>()).unwrap_or(0);
+            opencode["rssMb"] = json!(total / 1024);
+            opencode["threads"] = opencode["proc"]["threads"].clone();
+            opencode["fds"] = json!(std::fs::read_dir(format!("/proc/{pid}/fd")).map(|d| d.count()).ok());
+        }
     }
     v["daemon"] = json!({ "pid": std::process::id(), "proc": proc_status(std::process::id()) });
     v
@@ -682,6 +706,25 @@ mod tests {
     async fn body_json(resp: Response) -> Value {
         let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
         serde_json::from_slice(&bytes).unwrap()
+    }
+
+    #[test]
+    fn opencode_stall_needs_a_running_turn_and_a_known_silence() {
+        let status = |last: Value, turns: usize| json!({ "sse": { "lastEventSecs": last }, "activeTurns": vec![json!({}); turns] });
+        let limit = Duration::from_secs(1200);
+        assert!(opencode_stalled(&status(json!(1201), 1), limit));
+        assert!(!opencode_stalled(&status(json!(1200), 1), limit));
+        assert!(!opencode_stalled(&status(Value::Null, 1), limit), "unknown is not a stall");
+        assert!(!opencode_stalled(&status(json!(5000), 0), limit), "no turn is running");
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn the_opencode_server_gets_proc_details() {
+        let v = add_proc_info(json!({ "opencode": { "pid": std::process::id() }, "codex": { "pid": null } }));
+        let oc = &v["opencode"];
+        assert!(oc["proc"]["rssKib"].as_u64().is_some() && oc["rssMb"].as_u64().is_some(), "{oc}");
+        assert!(oc["fds"].as_u64().is_some_and(|n| n > 0) && oc["threads"].as_u64().is_some(), "{oc}");
     }
 
     #[tokio::test]

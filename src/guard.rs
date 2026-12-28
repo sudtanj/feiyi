@@ -22,7 +22,7 @@ const SECRET_VARS: &[&str] = &["PASEO_ZILONG_API_KEY", "PASEO_LITE_MCP_TOKEN", "
 /// Variable name prefixes holding secrets (the app's MCP server tokens).
 const SECRET_PREFIXES: &[&str] = &["PASEO_MCP_TOKEN_"];
 /// Paths that are secret wherever the home directory is.
-const SECRET_PATHS: &[&str] = &["/.claude/.credentials.json", "/.codex/auth.json", "/.ssh"];
+const SECRET_PATHS: &[&str] = &["/.claude/.credentials.json", "/.codex/auth.json", "/.ssh", "/.local/share/opencode/auth.json", "/opencode/auth.json"];
 /// What an agent may still read inside the state dir.
 const STATE_DIR_ALLOWED: &[&str] = &["/roles/", "/uploads/"];
 /// Tool input fields that hold a path, pattern or command.
@@ -46,11 +46,15 @@ pub fn hook_main() {
     }
 }
 
+/// The daemon's state dir: `PASEO_LITE_HOME`, else `~/.paseo-lite`.
+pub(crate) fn state_dir(home: &str) -> String {
+    std::env::var("PASEO_LITE_HOME").ok().filter(|s| !s.trim_end_matches('/').is_empty()).unwrap_or_else(|| format!("{home}/.paseo-lite"))
+}
+
 /// The deny output for this event, None to leave it to the normal flow.
 pub fn hook_output(event: &Value) -> Option<Value> {
     let home = std::env::var("HOME").ok().filter(|h| !h.is_empty())?;
-    let state = std::env::var("PASEO_LITE_HOME").ok().filter(|s| !s.trim_end_matches('/').is_empty()).unwrap_or_else(|| format!("{home}/.paseo-lite"));
-    let reason = denied(event, &home, &state)?;
+    let reason = denied(event, &home, &state_dir(&home))?;
     Some(json!({ "hookSpecificOutput": { "hookEventName": "PreToolUse", "permissionDecision": "deny", "permissionDecisionReason": reason } }))
 }
 
@@ -71,7 +75,7 @@ fn denied(event: &Value, home: &str, state: &str) -> Option<&'static str> {
     None
 }
 
-fn names_secret_path(text: &str, state: &str) -> bool {
+pub(crate) fn names_secret_path(text: &str, state: &str) -> bool {
     if SECRET_PATHS.iter().any(|p| text.contains(p)) || (text.contains("/proc/") && text.contains("/environ")) {
         return true;
     }
@@ -82,7 +86,7 @@ fn names_secret_path(text: &str, state: &str) -> bool {
     })
 }
 
-fn reads_secret_env(command: &str) -> bool {
+pub(crate) fn reads_secret_env(command: &str) -> bool {
     // Expansions only: grepping or committing a variable's name is fine.
     if SECRET_VARS.iter().chain(SECRET_PREFIXES).any(|v| command.contains(&format!("${v}")) || command.contains(&format!("${{{v}"))) {
         return true;
@@ -141,5 +145,26 @@ mod tests {
         assert!(!deny("Bash", "command", "git commit -m \"fix env (again)\""));
         assert!(!deny("Bash", "command", "set -euo pipefail; export FOO=bar"));
         assert!(!deny("Bash", "command", "grep -rn PASEO_ZILONG_API_KEY src"));
+    }
+
+
+    #[test]
+    fn blocks_the_opencode_auth_file_wherever_the_data_dir_is() {
+        let state = "/home/x/.paseo-lite";
+        assert!(names_secret_path("cat ~/.local/share/opencode/auth.json", state));
+        assert!(names_secret_path("/home/x/.local/share/opencode/auth.json", state));
+        assert!(names_secret_path("/data/xdg/opencode/auth.json", state), "a custom XDG_DATA_HOME");
+        assert!(deny("Bash", "command", "cat ~/.local/share/opencode/auth.json"));
+        assert!(deny("Read", "file_path", "/home/x/.local/share/opencode/auth.json"));
+        assert!(deny("Grep", "path", "/srv/xdg/opencode/auth.json"));
+    }
+
+    #[test]
+    fn an_unrelated_opencode_file_in_a_project_is_fine() {
+        let state = "/home/x/.paseo-lite";
+        assert!(!names_secret_path("cat /home/x/project/opencode.json", state));
+        assert!(!names_secret_path("ls /home/x/project/.opencode/agents", state));
+        assert!(!names_secret_path("cat src/opencode/auth.rs", state));
+        assert!(!deny("Bash", "command", "cat opencode.json"));
     }
 }

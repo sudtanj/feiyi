@@ -4,7 +4,7 @@
 
 A lightweight Rust daemon for the [Paseo](https://github.com/getpaseo/paseo) app: a rewrite of the
 Paseo daemon for low-spec machines (small VMs, Raspberry Pi, free-tier cloud instances). It runs
-**Claude Code** and **Codex** agents across all your projects from a single process, and reuses Paseo's
+**Claude Code**, **Codex** and **OpenCode** agents across all your projects from a single process, and reuses Paseo's
 **end-to-end encrypted relay**, so you can pair it with the Paseo apps exactly like the Node daemon.
 
 *The name:* Fei Yi (费祎), chancellor of Shu Han, was known for clearing heaps of state business quickly
@@ -21,20 +21,21 @@ history and pairing carry over without changes.
 |---|---|---|
 | Daemon runtime | Node.js, multi-package | one static Rust binary, single-threaded tokio runtime |
 | Codex | one `codex app-server` **per agent**, plus throwaway ones for model listing | **one shared** `codex app-server` for every agent in every project; threads are routed by `threadId`, each with its own `cwd`; the model list is cached on disk |
+| OpenCode | – | **one shared** `opencode serve` on 127.0.0.1 for every agent in every project, one SSE stream, the project directory sent with every request; the model list is cached on disk |
 | Claude Code | one long-lived `claude` child per agent | **one shared** `claude` process (more when the machine allows, see below); a process is bound to one session and `cwd`, so switching agents replaces it (`--resume`) |
-| One CLI at a time | both run freely | only one CLI has a process at any time. All turns from every project and both providers share one FIFO queue. The active CLI stays warm (pre-started at launch for the last used provider). When the next queued turn needs the other CLI, it waits for running turns to finish, the active CLI is shut down, and the other one cold-starts and stays warm until the next switch. Codex model listing never starts Codex while Claude Code is active |
+| One CLI at a time | both run freely | only one CLI has a process at any time. All turns from every project and both providers share one FIFO queue. The active CLI stays warm (pre-started at launch for the last used provider). When the next queued turn needs the other CLI, it waits for running turns to finish, the active CLI is shut down, and the other one cold-starts and stays warm until the next switch. Codex model listing never starts Codex while Claude Code is active. OpenCode model listing starts `opencode serve` only while OpenCode is the active CLI, and its process group is gone before the next CLI starts |
 | Queued messages | each waits for its own turn | messages sent to a chat while it is busy are combined into **one** turn when the current one finishes (same conversation, one round trip, the context is sent once). Each still shows as its own bubble; slash commands always run on their own |
 | Agents at once | each agent runs freely | `auto` by default: it starts at the ceiling below and drops one turn at a time when pressure builds up, then adds one back, queue or not, once the machine has stayed calm for `PASEO_AUTO_STABLE_SECS` (memory stalls under 5%, low CPU pressure, little CPU throttling, room for every unused slot plus one more agent (memory plus the 128 MB reserve, and processes), held for the whole window, where memory held by warm idle Claude processes counts as room); when growing relied on that memory and a turn is waiting, one idle process is released before it starts (if its context is past half the auto-compact thresholds and memory is not critical, it is compacted first, while the prompt cache is warm, and released when that turn ends). A slot is dropped only under real shortage (free memory short of one agent plus the reserve, CPU pressure or throttling, few pids left, or memory stalls of 25% or more), not on a stall blip of 10-25% with free memory; those still pause warm-ups. Running turns are never stopped, and spare warm processes are released. In Docker every figure is the container's: the cgroup memory limit (`--memory`, `memory.high`), CPU quota (`--cpus`, `--cpuset-cpus`), pids limit (`--pids-limit`) and the container's own pressure, re-read every minute so `docker update` applies live. The ceiling is the smallest of: what the memory limit (less 128 MB for the daemon) fits at `PASEO_AGENT_MB` per agent, twice the CPU count, what the pids limit fits at 64 pids per agent, and `PASEO_AUTO_MAX_AGENTS`; on a 1 GB VM set up with zram swap, `PASEO_AGENT_MB=135` and a 320-pids limit that is four. A number in `PASEO_CLAUDE_MAX_LIVE` / `PASEO_CODEX_MAX_ACTIVE` fixes the cap instead |
 | Staying in control | – | the daemon keeps the room to step in: agents get an OOM score above the daemon's own (Docker's `--oom-score-adj` is shared by the whole container), so the kernel kills an agent first; when the container is nearly out of memory or pids, the limit drops at once and every idle `claude` process is stopped (fixed caps included); warm-ups wait while the machine is strained |
 | Images and files | inline images and uploaded files | same protocol: images sent with a message and files uploaded through `file.upload` (binary frames, up to 100 MB) are saved under `~/.paseo-lite/uploads` (kept 14 days). The agent is told each file's path; images are also given to the model as images (Claude image blocks, Codex local images) |
-| Usage | plan limit windows from provider plugins | tokens and cost **per provider and model**, booked from the CLIs' own totals (Claude Code `modelUsage` incl. its USD cost; Codex `tokenUsage`, priced from LiteLLM's public price list, refreshed daily). Shown in the app's Usage screen: cost today / 7 / 30 days / all time, tokens, the in/cached/out split, the top models, the 30-day daily average, a 30-day projection, the prompt cache hit rate and each of the last 30 days, plus one card per model with its cost and tokens over 7 / 30 days and all time, the token split and the effective cost per 1M tokens; an agent's view adds its own spend. Costs are API list prices (what the tokens would cost through the API), not subscription billing. Days are UTC; kept in `~/.paseo-lite/usage.json` |
-| Usage limits | the turn fails; you send it again after the reset | the turn **waits** for the Claude / Codex usage limit to reset (time read from Claude's rate-limit event or Codex's rate-limit windows), then continues on its own and runs anything queued meanwhile; the chat says when. Sending a message tries again at once; stop cancels (`PASEO_RESUME_AFTER_LIMIT`) |
+| Usage | plan limit windows from provider plugins | tokens and cost **per provider and model**, booked from the CLIs' own totals (Claude Code `modelUsage` incl. its USD cost; Codex `tokenUsage`, priced from LiteLLM's public price list, refreshed daily). Shown in the app's Usage screen: cost today / 7 / 30 days / all time, tokens, the in/cached/out split, the top models, the 30-day daily average, a 30-day projection, the prompt cache hit rate and each of the last 30 days, plus one card per model with its cost and tokens over 7 / 30 days and all time, the token split and the effective cost per 1M tokens; an agent's view adds its own spend. Costs are API list prices (what the tokens would cost through the API), not subscription billing. Days are UTC; kept in `~/.paseo-lite/usage.json`. OpenCode tokens and cost per model come from OpenCode's own per-step figures, not the price list; free and local models show 0, and the card says "no cost reported" when OpenCode sent none. The per-chat total cost is not shown for OpenCode chats |
+| Usage limits | the turn fails; you send it again after the reset | the turn **waits** for the Claude / Codex usage limit to reset (time read from Claude's rate-limit event or Codex's rate-limit windows), then continues on its own and runs anything queued meanwhile; the chat says when. Sending a message tries again at once; stop cancels (`PASEO_RESUME_AFTER_LIMIT`). OpenCode is excluded: a rate-limit error fails the turn |
 | Timelines | in memory | append-only JSONL on disk; streamed chunks merged into one row; unloaded from memory after `PASEO_TIMELINE_UNLOAD_SECS` idle; tool output clipped to 16 KiB |
 | Data use | — | streamed text is sent to the app in ~150 ms batches instead of one message per delta; Claude Code runs with `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1` (no telemetry or update checks); contexts are compacted at `PASEO_AUTO_COMPACT_TOKENS`. `diagnostics` lists the bytes sent to apps per message type |
-| MCP servers | per agent, per provider | one [zilong-router](https://github.com/sudtanj/zilong-router) MCP gateway (`PASEO_ZILONG_MCP_URL`) for every Claude Code and Codex agent, see [MCP: zilong-router](#mcp-zilong-router), plus the built-in `feiyi` debug MCP server (see [MCP: feiyi](#mcp-feiyi)); Paseo's own agent-control MCP server is not provided |
+| MCP servers | per agent, per provider | one [zilong-router](https://github.com/sudtanj/zilong-router) MCP gateway (`PASEO_ZILONG_MCP_URL`) for every Claude Code and Codex agent, see [MCP: zilong-router](#mcp-zilong-router), plus the built-in `feiyi` debug MCP server (see [MCP: feiyi](#mcp-feiyi)); Paseo's own agent-control MCP server is not provided. OpenCode gets zilong-router only, through `OPENCODE_CONFIG_CONTENT` with the key as a `{file:}` reference to a 0600 file in the state directory; it does not get the `feiyi` debug server, and servers added in the app are not passed to it |
 | Projects | — | a project is just a directory; adding one costs no process and no memory until an agent runs a turn |
 
-Idle cost is the daemon plus one warm process of the active CLI (`claude` or `codex app-server`). Set `PASEO_CODEX_KEEP_WARM=0` / `PASEO_CLAUDE_KEEP_WARM=0` to start them on demand and release them after `PASEO_CODEX_IDLE_SECS` / `PASEO_CLAUDE_IDLE_SECS` instead.
+Idle cost is the daemon plus one warm process of the active CLI (`claude`, `codex app-server` or `opencode serve`). Set `PASEO_CODEX_KEEP_WARM=0` / `PASEO_OPENCODE_KEEP_WARM=0` / `PASEO_CLAUDE_KEEP_WARM=0` to start them on demand and release them after `PASEO_CODEX_IDLE_SECS` / `PASEO_OPENCODE_IDLE_SECS` / `PASEO_CLAUDE_IDLE_SECS` instead. The memory of `opencode serve` has not been measured yet.
 
 <!-- bench:summary -->
 On a simulated GCP e2-micro (free tier) the daemon is listening 0.52 s after start and idles at 9.5 MiB RSS; a follow-up turn takes 0.81 s end to end, and 6 chats at once, 3 turns each finish in 16.44 s with the daemon peaking at 9.6 MiB RSS (0 errors; see [Benchmark](#benchmark)).
@@ -219,8 +220,15 @@ feiyi pair               # print the pairing link again
 PASEO_LISTEN=0.0.0.0:6768 PASEO_PASSWORD=secret feiyi
 ```
 
-`claude` and/or `codex` must be on `PATH` and already logged in. To use other binaries, set
-`PASEO_CLAUDE_BIN` / `PASEO_CODEX_BIN`.
+`claude`, `codex` and/or `opencode` must be on `PATH` and already logged in. To use other binaries, set
+`PASEO_CLAUDE_BIN` / `PASEO_CODEX_BIN` / `PASEO_OPENCODE_BIN`.
+
+To install OpenCode, run `npm i -g opencode-ai` or `curl -fsSL https://opencode.ai/install | bash`, then
+`opencode auth login` once on the machine. feiyi never stores provider keys and never reads OpenCode's data
+directory (it holds transcripts and provider keys in plain text); the daemon only adds its path to the secret-guard
+list. A systemd user unit has a short `PATH`: set `Environment=PATH=...` or `Environment=PASEO_OPENCODE_BIN=/abs/path/opencode`
+(see `contrib/feiyi.service`). In Docker, add the binary by bind mount or a derived image and keep `auth.json` on a volume.
+`opencode serve` starts more threads and processes than the other CLIs; with `--pids-limit` use at least 256 until measured.
 
 | Variable | Default | Meaning |
 |---|---|---|
@@ -243,6 +251,11 @@ PASEO_LISTEN=0.0.0.0:6768 PASEO_PASSWORD=secret feiyi
 | `PASEO_AUTO_MAX_AGENTS` | `8` | `auto`: never more agents at once than this |
 | `PASEO_AUTO_STABLE_SECS` | `150` | `auto`: how long the machine must stay calm, with room for the unused slots plus one, before adding a worker (queue or not) |
 | `PASEO_CODEX_KEEP_WARM` | `true` | start the app-server with the daemon and keep it up |
+| `PASEO_OPENCODE_BIN` | `opencode` | the OpenCode binary, a name on `PATH` or an absolute path |
+| `PASEO_OPENCODE_KEEP_WARM` | `true` | start `opencode serve` with the daemon while OpenCode is the active CLI and keep it up |
+| `PASEO_OPENCODE_IDLE_SECS` | `300` | idle time before `opencode serve` stops (when keep-warm is off; `0` = never) |
+| `PASEO_OPENCODE_MAX_ACTIVE` | `auto` | max concurrent OpenCode turns, or `auto`; extra prompts queue |
+| `PASEO_OPENCODE_PORT` | – | fixed port for `opencode serve`; unset picks a free one. A fixed port that is in use fails the start and names the variable |
 | `PASEO_AGENT_NICE` | `10` | CPU niceness of `claude` / `codex` and everything they run (0 = off) |
 | `PASEO_AGENT_OOM_SCORE_ADJ` | `500` | added to the daemon's own OOM score for agent processes (up to 1000), so the kernel kills them before the daemon (0 = off) |
 | `PASEO_AGENT_LOW_IO` | `true` | lowest best-effort I/O priority for agent processes |
@@ -311,6 +324,37 @@ Changes apply to agent processes started afterwards, not running ones: Claude Co
 `_`) on the app-server's environment, never on a command line, and is masked from agent shells like the other `PASEO_*`
 variables.
 
+## OpenCode security
+
+- Permissions: `OPENCODE_CONFIG_CONTENT` sets `ask` for bash, edit, write, webfetch, read and
+  `external_directory`, for the top level and for the `build` and `plan` agents. Outside-project access is prompted in build mode and refused in bypass. The plan mode is read-only. Bypass
+  answers `once` for a chat that is in bypass mode and rejects `external_directory` and `doom_loop`; in other modes both
+  are asked like any request. Every request, bypass included, is string-matched against the secret-path and
+  secret-variable rules and rejected on a match; a path in a request is also resolved against the chat's directory or its git root, so a
+  symlink to `auth.json` is caught. This is matching on text, not a sandbox. A guard plugin for OpenCode is not built yet.
+- A project's own `opencode.json` is merged by OpenCode and feiyi cannot switch that off (the documented config options
+  have no such switch). The per-agent permissions above stop it from loosening the defaults, but it can still add MCP
+  servers, plugins and agents. Do not point OpenCode chats at a repository you do not trust.
+- The key file for zilong-router is written before each server start and removed when the server stops. Before it uses
+  the password, feiyi sends one request without it and requires a 401; any other answer kills the server and fails the turn.
+- The child gets an allowlist of environment variables (`PATH`, `HOME`, `LANG`, `LC_*`, `TERM`, `TMPDIR`, `XDG_*`, `USER`, `SHELL`,
+  proxy and CA variables, `GH_TOKEN`) plus a random per-launch `OPENCODE_SERVER_PASSWORD`, the config and `OPENCODE_DISABLE_AUTOUPDATE=1`.
+  Provider keys such as `ANTHROPIC_API_KEY` are not passed; log in with `opencode auth login`.
+- The server listens on 127.0.0.1 only. The password keeps other local users and browsers out. The agent's own shell
+  inherits it, so it does not protect against the agent. For real isolation run OpenCode under bwrap or as a separate user.
+- `{file:}` references in the zilong-router header are not verified against a real OpenCode install.
+
+## What OpenCode lacks
+
+- No waiting out usage limits, no auto-compact, no company roles or sub-agents, no slash commands, no image attachments
+  (the text arrives with a note), no reasoning-effort picker, no plan or limit windows, no Token Saver RTK, no per-server MCP
+  toggles, no Paseo tool bridge.
+- Every switch to OpenCode is a cold start. The model picker stays empty ("Start an OpenCode chat to load models") until the
+  first OpenCode chat when no cache exists.
+- OpenCode's own network traffic (providers, sharing) is outside feiyi's control; feiyi only sets `OPENCODE_DISABLE_AUTOUPDATE=1`.
+- Not yet verified against a real install: event and route shapes, the model filter, the permission config keys and the
+  server password check.
+
 ## MCP: feiyi
 
 Every Claude Code and Codex agent (and its sub-agents) also gets `feiyi`, an MCP server built into the daemon
@@ -326,7 +370,7 @@ a random token made at each daemon start, and must come from this machine. Claud
 | `daemon_status` | version, pid, uptime, config with secrets redacted (Token Saver levels under `config.tokenSaver`), turn capacity (limit, running, queued, ceiling and what bounds it, last grow/shrink decision), cgroup memory/swap/pids, memory and CPU pressure, load average, and `rpcErrors`: the `rpc_error` replies sent to apps since start, counted by request type and error |
 | `list_agents` | `{limit=20, includeArchived=false}`: the most recently updated agents: provider, title, cwd, status, CLI slot or queue position, queued messages, retry/limit state, last activity and error, pending permissions |
 | `agent_timeline` | `{agentId, limit=50}`: the agent's latest timeline rows, long text cut to ~2000 characters |
-| `agent_processes` | live `claude` processes (agent, pid, busy, holding sub-agents, idle time, RSS/swap and descendants from `/proc`), prompts waiting for a slot, the shared `codex app-server` |
+| `agent_processes` | live `claude` processes (agent, pid, busy, holding sub-agents, idle time, RSS/swap and descendants from `/proc`), prompts waiting for a slot, the shared `codex app-server`, the shared `opencode serve` (pid, port, stream state, memory, threads, open files) |
 | `daemon_logs` | `{lines=200, filter?}`: recent log lines (the last 2000, at every level, are kept in memory even when `PASEO_LOG_CONSOLE_LEVEL` hides them) |
 | `list_projects` | projects and workspaces with agent counts |
 | `rpc` | `{message}`: one app-protocol session message through the same handler the app uses, returning its replies. Can change state |
@@ -381,6 +425,8 @@ src/server.rs            HTTP + /ws + embedded UI
 src/relay.rs, e2ee.rs    relay v2 client + NaCl box channel
 src/providers/claude*.rs Claude Code pool + stream-json parser
 src/providers/codex*.rs  shared Codex app-server client + event mapping
+src/providers/opencode*.rs shared `opencode serve` client, SSE reader + event mapping
+src/http1.rs             HTTP/1.1 request and response parsing shared by push and OpenCode
 src/mcp.rs               MCP servers for agents (zilong-router, feiyi) as Claude --mcp-config / Codex -c overrides
 src/mcp_server.rs        the built-in feiyi debug MCP server (/mcp)
 src/token_saver/         Token Saver: Caveman/Ponytail prompts, RTK output compression + Claude Bash hook

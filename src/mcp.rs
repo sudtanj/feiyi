@@ -10,6 +10,9 @@
 //!   and reaches Codex as `PASEO_LITE_MCP_TOKEN` on the app-server's
 //!   environment.
 //!
+//! - OpenCode gets zilong-router only, inside `OPENCODE_CONFIG_CONTENT`, with the
+//!   key as a `{file:}` reference to a private file (see `opencode_config`).
+//!
 //! Secrets never go on a command line: Claude reads them from a private
 //! (0600) `--mcp-config` file, Codex from its environment.
 
@@ -264,6 +267,68 @@ fn codex_env_for(cfg: &Config, user: &[UserServer]) -> Vec<(String, String)> {
     debug.chain(user.iter().filter(|u| u.codex).filter_map(|u| Some((user_token_env(&u.name), u.token.clone()?)))).collect()
 }
 
+/// The key file `opencode_config` points at, always an absolute path.
+fn opencode_key_path(cfg: &Config) -> PathBuf {
+    std::path::absolute(&cfg.home).unwrap_or_else(|_| cfg.home.clone()).join("opencode-zilong.key")
+}
+
+/// Content of `OPENCODE_CONFIG_CONTENT`: ask before bash, edits, writes and fetches, a read-only
+/// plan agent, and zilong-router when configured. The key is a `{file:}` reference to a 0600
+/// file, so nothing secret is in the string. The `feiyi` debug server is not passed on.
+pub fn opencode_config(cfg: &Config) -> Option<String> {
+    let mut mcp = serde_json::Map::new();
+    if let Some(url) = &cfg.zilong_mcp_url {
+        let mut server = json!({ "type": "remote", "url": url });
+        if cfg.zilong_api_key.is_some() {
+            server["headers"] = json!({ "Authorization": format!("Bearer {{file:{}}}", opencode_key_path(cfg).display()) });
+        }
+        mcp.insert(NAME.to_string(), server);
+    }
+    // A project's opencode.json can override the top-level `permission`; repeating the map under
+    // each agent feiyi names (plan is stricter) keeps it from loosening the defaults.
+    let ask = json!({ "bash": "ask", "edit": "ask", "write": "ask", "webfetch": "ask", "read": "ask", "external_directory": "ask" });
+    let config = json!({
+        "permission": ask,
+        "agent": {
+            "build": { "permission": ask },
+            "plan": { "permission": { "edit": "deny", "write": "deny", "bash": "ask", "webfetch": "ask", "read": "ask", "external_directory": "ask" } },
+        },
+        "mcp": mcp,
+    });
+    serde_json::to_string(&config).ok()
+}
+
+/// Removes the key file; the server has read it by the time it listens.
+pub fn remove_opencode_key_file(cfg: &Config) -> std::io::Result<()> {
+    match std::fs::remove_file(opencode_key_path(cfg)) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
+}
+
+/// Writes the zilong key where `opencode_config` points (0600, the key and nothing else), or
+/// removes a stale file when no key is configured.
+pub fn write_opencode_key_file(cfg: &Config) -> std::io::Result<Option<PathBuf>> {
+    let path = opencode_key_path(cfg);
+    let Some(key) = &cfg.zilong_api_key else {
+        return remove_opencode_key_file(cfg).map(|_| None);
+    };
+    crate::util::write_atomic(&path, key.as_bytes(), true)?;
+    Ok(Some(path))
+}
+
+/// Set on every OpenCode child next to the allowlisted variables: feiyi manages the install.
+pub const OPENCODE_NO_UPDATE: (&str, &str) = ("OPENCODE_DISABLE_AUTOUPDATE", "1");
+
+/// The variables an OpenCode child may inherit; everything else, daemon secrets and provider
+/// keys included, is dropped.
+pub fn opencode_env(vars: impl IntoIterator<Item = (String, String)>) -> Vec<(String, String)> {
+    const NAMES: &[&str] = &[
+        "PATH", "HOME", "LANG", "TERM", "TMPDIR", "USER", "SHELL", "GH_TOKEN", "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy", "SSL_CERT_FILE", "SSL_CERT_DIR", "NODE_EXTRA_CA_CERTS", "CURL_CA_BUNDLE",
+    ];
+    vars.into_iter().filter(|(k, _)| NAMES.contains(&k.as_str()) || k.starts_with("LC_") || k.starts_with("XDG_")).collect()
+}
+
 /// A TOML basic string (JSON string escaping is valid TOML for these).
 fn toml_str(s: &str) -> String {
     serde_json::to_string(s).unwrap_or_default()
@@ -404,5 +469,114 @@ mod tests {
         for url in ["", "ftp://h/mcp", "h/mcp", "http://", "https:///mcp", "http://:80/", "https://h /mcp", "javascript:alert(1)"] {
             assert!(check_user_server("docs", url, &[]).is_err(), "{url}");
         }
+    }
+
+    fn oc_cfg() -> Config {
+        let mut cfg = Config::load(&[]);
+        cfg.home = std::env::temp_dir().join(format!("feiyi-occfg-{}", crate::util::new_id()));
+        std::fs::create_dir_all(&cfg.home).unwrap();
+        cfg.zilong_mcp_url = None;
+        cfg.zilong_api_key = None;
+        cfg.debug_mcp = None;
+        cfg
+    }
+
+    fn parsed(cfg: &Config) -> Value {
+        serde_json::from_str(&opencode_config(cfg).expect("OpenCode always gets a config")).unwrap()
+    }
+
+    #[test]
+    fn opencode_config_zilong_uses_a_file_reference() {
+        let mut cfg = oc_cfg();
+        cfg.zilong_mcp_url = Some("http://pi:20128/mcp".into());
+        cfg.zilong_api_key = Some("sk-secret-dummy".into());
+        let key_path = write_opencode_key_file(&cfg).unwrap().expect("a key file");
+        let text = opencode_config(&cfg).unwrap();
+        let config: Value = serde_json::from_str(&text).unwrap();
+        let zilong = &config["mcp"]["zilong-router"];
+        assert_eq!((zilong["type"].as_str(), zilong["url"].as_str()), (Some("remote"), Some("http://pi:20128/mcp")));
+        assert_eq!(zilong["headers"]["Authorization"], format!("Bearer {{file:{}}}", key_path.display()));
+        assert!(key_path.is_absolute() && key_path.starts_with(&cfg.home));
+        assert!(!text.contains("sk-secret-dummy"), "the key itself is never in the string");
+        cfg.zilong_api_key = None;
+        assert!(parsed(&cfg)["mcp"]["zilong-router"].get("headers").is_none(), "no key, no headers");
+        let _ = std::fs::remove_dir_all(&cfg.home);
+    }
+
+    #[test]
+    fn opencode_config_never_has_the_feiyi_server() {
+        let mut cfg = oc_cfg();
+        for debug_on in [false, true] {
+            cfg.debug_mcp = debug_on.then(|| debug("http://127.0.0.1:6768/mcp"));
+            let text = opencode_config(&cfg).unwrap();
+            assert!(!text.contains("\"feiyi\"") && !text.contains("t0ken") && !text.contains("6768"), "debug_mcp={debug_on}: {text}");
+        }
+        let _ = std::fs::remove_dir_all(&cfg.home);
+    }
+
+    #[test]
+    fn opencode_config_without_mcp_has_permission_only() {
+        let cfg = oc_cfg();
+        let config = parsed(&cfg);
+        let ask = json!({ "bash": "ask", "edit": "ask", "write": "ask", "webfetch": "ask", "read": "ask", "external_directory": "ask" });
+        assert_eq!(config["permission"], ask);
+        assert_eq!(config["agent"]["build"]["permission"], ask, "a project config cannot loosen the build agent");
+        assert_eq!(config["agent"]["plan"]["permission"]["read"], "ask");
+        assert_eq!(config["agent"]["plan"]["permission"]["external_directory"], "ask");
+        assert_eq!(config["agent"]["plan"]["permission"]["edit"], "deny");
+        assert_eq!(config["agent"]["plan"]["permission"]["write"], "deny");
+        assert!(config.get("mcp").map_or(true, |m| m.as_object().is_some_and(|o| o.is_empty())), "{config}");
+        let _ = std::fs::remove_dir_all(&cfg.home);
+    }
+
+    #[test]
+    fn opencode_key_file_can_be_removed_and_removing_twice_is_fine() {
+        let mut cfg = oc_cfg();
+        cfg.zilong_api_key = Some("sk-one".into());
+        let path = write_opencode_key_file(&cfg).unwrap().unwrap();
+        remove_opencode_key_file(&cfg).unwrap();
+        assert!(!path.exists());
+        remove_opencode_key_file(&cfg).unwrap();
+        let _ = std::fs::remove_dir_all(&cfg.home);
+    }
+
+    #[test]
+    fn opencode_key_file_is_private_exact_rewritten_and_removed() {
+        use std::os::unix::fs::PermissionsExt;
+        let mut cfg = oc_cfg();
+        assert_eq!(write_opencode_key_file(&cfg).unwrap(), None);
+        cfg.zilong_api_key = Some("sk-one".into());
+        let path = write_opencode_key_file(&cfg).unwrap().unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"sk-one", "the exact bytes, no newline");
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        cfg.zilong_api_key = Some("sk-two".into());
+        assert_eq!(write_opencode_key_file(&cfg).unwrap().unwrap(), path);
+        assert_eq!(std::fs::read(&path).unwrap(), b"sk-two");
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        cfg.zilong_api_key = None;
+        assert_eq!(write_opencode_key_file(&cfg).unwrap(), None);
+        assert!(!path.exists(), "removed when no key is configured");
+        let _ = std::fs::remove_dir_all(&cfg.home);
+    }
+
+    #[test]
+    fn opencode_env_allowlist() {
+        // The plan says "the first fourteen names" but lists fifteen; the fifteen are allowed.
+        let allowed = ["PATH", "HOME", "LANG", "LC_ALL", "TERM", "TMPDIR", "XDG_CONFIG_HOME", "USER", "SHELL", "HTTPS_PROXY", "https_proxy", "NO_PROXY", "SSL_CERT_FILE", "NODE_EXTRA_CA_CERTS", "GH_TOKEN"];
+        let denied = [
+            "PASEO_PASSWORD", "PASEO_ZILONG_API_KEY", "PASEO_LITE_MCP_TOKEN", "FEIYI_BACKUP_PASSPHRASE", "CLAUDE_CODE_OAUTH_TOKEN", "CODEX_API_KEY", "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "RANDOM_THING",
+            "OPENCODE_SERVER_PASSWORD", "OPENCODE_CONFIG_CONTENT", "OPENCODE_DISABLE_AUTOUPDATE", "PASEO_OPENCODE_PORT", "LD_PRELOAD", "NODE_OPTIONS", "path", "XDGX", "LCALL",
+        ];
+        let vars: Vec<(String, String)> = allowed.iter().chain(denied.iter()).map(|k| (k.to_string(), format!("value-of-{k}"))).collect();
+        let got = opencode_env(vars);
+        let mut names: Vec<&str> = got.iter().map(|(k, _)| k.as_str()).collect();
+        names.sort_unstable();
+        let mut want = allowed.to_vec();
+        want.sort_unstable();
+        assert_eq!(names, want);
+        assert!(got.iter().all(|(k, v)| *v == format!("value-of-{k}")), "values pass through unchanged");
+        let more = opencode_env(["http_proxy", "HTTP_PROXY", "no_proxy", "SSL_CERT_DIR", "CURL_CA_BUNDLE", "LC_CTYPE", "XDG_DATA_HOME", "XDG_RUNTIME_DIR"].map(|k| (k.to_string(), "x".to_string())));
+        assert_eq!(more.len(), 8, "the rest of the documented allowlist");
+        assert!(opencode_env(Vec::<(String, String)>::new()).is_empty());
     }
 }

@@ -256,6 +256,10 @@ list. A systemd user unit has a short `PATH`: set `Environment=PATH=...` or `Env
 | `PASEO_OPENCODE_IDLE_SECS` | `300` | idle time before `opencode serve` stops (when keep-warm is off; `0` = never) |
 | `PASEO_OPENCODE_MAX_ACTIVE` | `auto` | max concurrent OpenCode turns, or `auto`; extra prompts queue |
 | `PASEO_OPENCODE_PORT` | – | fixed port for `opencode serve`; unset picks a free one. A fixed port that is in use fails the start and names the variable |
+| `PASEO_ANTIGRAVITY_BIN` | `agy` | the Antigravity binary, a name on `PATH` or an absolute path |
+| `PASEO_ANTIGRAVITY_KEEP_WARM` | `false` | start `agy acp` with the daemon while Antigravity is the active CLI and keep it up |
+| `PASEO_ANTIGRAVITY_IDLE_SECS` | `120` | idle time before `agy acp` stops (`0` = never) |
+| `PASEO_ANTIGRAVITY_MAX_ACTIVE` | `1` | max concurrent Antigravity turns, or `auto`; extra prompts queue |
 | `PASEO_AGENT_NICE` | `10` | CPU niceness of `claude` / `codex` and everything they run (0 = off) |
 | `PASEO_AGENT_OOM_SCORE_ADJ` | `500` | added to the daemon's own OOM score for agent processes (up to 1000), so the kernel kills them before the daemon (0 = off) |
 | `PASEO_AGENT_LOW_IO` | `true` | lowest best-effort I/O priority for agent processes |

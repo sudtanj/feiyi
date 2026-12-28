@@ -45,7 +45,7 @@ mod worktrees;
 use config::Config;
 use std::sync::Arc;
 
-const HELP: &str = "feiyi — low-resource daemon for Claude Code, Codex and OpenCode agents
+const HELP: &str = "feiyi — low-resource daemon for Claude Code, Codex, OpenCode and Antigravity agents
 
 USAGE:
     feiyi [--listen HOST:PORT] [--no-relay]   run the daemon
@@ -65,6 +65,7 @@ ENVIRONMENT (selection):
     PASEO_CLAUDE_IDLE_SECS   keep-warm time for an idle claude process (default 300)
     PASEO_CODEX_IDLE_SECS    idle time before the shared codex app-server exits (default 300)
     PASEO_OPENCODE_BIN       the opencode binary (default opencode); also _KEEP_WARM (true), _IDLE_SECS (300, 0 = never), _MAX_ACTIVE (auto), _PORT (default: a free port)
+    PASEO_ANTIGRAVITY_BIN    the agy binary (default agy); also _KEEP_WARM (false), _IDLE_SECS (120, 0 = never), _MAX_ACTIVE (1, or auto), _TEST_TIMEOUTS (tests only: abort=,perm=,stage=,stall= in seconds)
     PASEO_DEFAULT_SYSTEM_PROMPT  instructions for every agent (default: do not run/test the app locally, ask questions up front then work unattended; set empty to disable)
     PASEO_CLAUDE_SUBAGENT_PROMPT  extra instructions for Claude Code agents (default: hand work to background sub-agents and stay free; set empty to disable)
     PASEO_CLAUDE_MAX_SUBAGENTS    sub-agents one Claude Code agent may run at once; none start while memory is critical (default 2)

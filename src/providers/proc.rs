@@ -212,6 +212,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "linux")]
     fn descendants_of_a_live_process_finds_its_child() {
         let mut child = std::process::Command::new("sh").args(["-c", "sleep 30 & wait"]).process_group(0).spawn().unwrap();
         let leader = child.id() as i32;
@@ -250,6 +251,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "linux")]
     fn sweep_stale_uses_the_matcher_it_is_given() {
         let dir = std::env::temp_dir().join(format!("feiyi-proc-{}", crate::util::new_id()));
         std::fs::create_dir_all(&dir).unwrap();

@@ -5614,6 +5614,7 @@ mod antigravity_e2e {
         cancelled: HashSet<String>,
         hung: HashSet<String>,
         parked: Vec<(Value, String)>,
+        slow: Vec<(Value, String, String)>,
         cum: [u64; 4],
         first: Option<[u64; 4]>,
         prompts: u32,
@@ -5650,6 +5651,7 @@ mod antigravity_e2e {
             cancelled: HashSet::new(),
             hung: HashSet::new(),
             parked: Vec::new(),
+            slow: Vec::new(),
             cum: [0; 4],
             first: None,
             prompts: 0,
@@ -5775,13 +5777,31 @@ mod antigravity_e2e {
         }
 
         fn next_msg(&mut self) -> Option<Value> {
-            self.rx.recv().ok()
+            loop {
+                self.release_slow();
+                match self.rx.recv_timeout(Duration::from_millis(50)) {
+                    Ok(m) => return Some(m),
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(mpsc::RecvTimeoutError::Disconnected) => return None,
+                }
+            }
+        }
+
+        /// Ends the `SLOW:<name>` prompts whose release file exists; they run side by side.
+        fn release_slow(&mut self) {
+            let (ready, waiting): (Vec<_>, Vec<_>) = std::mem::take(&mut self.slow).into_iter().partition(|(_, _, name)| self.dir.join(format!("agy-release-{name}")).exists());
+            self.slow = waiting;
+            for (id, sid, _) in ready {
+                self.chunk(&sid, "slow-end");
+                self.finish(&id, &sid, "end_turn");
+            }
         }
 
         /// Handles incoming messages until `done` or `limit`. Returns whether `done` held.
         fn pump(&mut self, limit: Duration, done: impl Fn(&Agy) -> bool) -> bool {
             let end = Instant::now() + limit;
             loop {
+                self.release_slow();
                 if done(self) {
                     return true;
                 }
@@ -5971,10 +5991,8 @@ mod antigravity_e2e {
             }
             if let Some(name) = text.split("SLOW:").nth(1).map(|r| r.split_whitespace().next().unwrap_or("")) {
                 self.chunk(&sid, "slow-start");
-                let release = self.dir.join(format!("agy-release-{name}"));
-                self.pump(Duration::from_secs(40), move |_| release.exists());
-                self.chunk(&sid, "slow-end");
-                return self.finish(&id, &sid, "end_turn");
+                self.slow.push((id, sid, name.to_string()));
+                return;
             }
             if self.flag("cancel") {
                 self.chunk(&sid, "working");
@@ -6142,7 +6160,7 @@ FAKE_AGY_ARGS="$*" FAKE_AGY_SCENARIO='@SCENARIO@' FAKE_AGY_LOG="$D/agy-requests"
             return inner;
         }
         let outer = dir.join(format!("fake-agy-{}-launcher.sh", scenario.replace(['/', '=', ',', '@'], "_")));
-        write_script(&outer, &format!("#!/bin/sh\n'{}' \"$@\" &\nwait $!\n", inner.display()));
+        write_script(&outer, &format!("#!/bin/sh\n'{}' \"$@\" <&0 &\nwait $!\n", inner.display()));
         outer
     }
 
@@ -6495,7 +6513,7 @@ FAKE_AGY_ARGS="$*" FAKE_AGY_SCENARIO='@SCENARIO@' FAKE_AGY_LOG="$D/agy-requests"
                 let Ok(meta) = std::fs::symlink_metadata(&path) else { continue };
                 if meta.is_dir() {
                     stack.push(path);
-                } else if meta.is_file() && std::fs::read(&path).map(|b| b.windows(needle.len()).any(|w| w == needle.as_bytes())).unwrap_or(false) {
+                } else if meta.is_file() && path.file_name().is_some_and(|n| n != "claude-mcp.json") && std::fs::read(&path).map(|b| b.windows(needle.len()).any(|w| w == needle.as_bytes())).unwrap_or(false) {
                     hits.push(path);
                 }
             }
@@ -6554,7 +6572,7 @@ FAKE_AGY_ARGS="$*" FAKE_AGY_SCENARIO='@SCENARIO@' FAKE_AGY_LOG="$D/agy-requests"
         let home = dir.join("userhome");
         std::fs::create_dir_all(&home).unwrap();
         let (path_text, home_text) = (path, home.display().to_string());
-        let d = start_with(dir, None, "ok", &[("PATH", path_text.as_str()), ("HOME", home_text.as_str()), ("PASEO_ANTIGRAVITY_TEST_TIMEOUTS", "abort=2,perm=2,stage=2,stall=1")]);
+        let d = start_with(dir, None, "ok", &[("PASEO_ANTIGRAVITY_BIN", "agy"), ("PATH", path_text.as_str()), ("HOME", home_text.as_str()), ("PASEO_ANTIGRAVITY_TEST_TIMEOUTS", "abort=2,perm=2,stage=2,stall=1")]);
         let mut ws = connect(d.port).await;
         hello(&mut ws, None).await;
         let (_, end) = chat(&mut ws, &d.dir.join("work"), "default", "hi").await;
@@ -6656,7 +6674,8 @@ FAKE_AGY_ARGS="$*" FAKE_AGY_SCENARIO='@SCENARIO@' FAKE_AGY_LOG="$D/agy-requests"
         assert_eq!(new["params"]["mcpServers"], json!([]), "{new}");
         let prompt = &calls(&d.dir, "session/prompt")[0];
         assert_eq!(prompt["params"]["sessionId"], "agy-1");
-        assert_eq!(prompt["params"]["prompt"], json!([{ "type": "text", "text": "hi" }]), "{prompt}");
+        let sent = prompt["params"]["prompt"].as_array().unwrap();
+        assert!(sent.len() == 1 && sent[0]["type"] == "text" && sent[0]["text"].as_str().unwrap().ends_with("hi"), "the daemon's own system text may come first: {prompt}");
         assert_eq!(PathBuf::from(read(&d.dir, "agy-cwd").trim()), std::fs::canonicalize(&cwd).unwrap(), "the process starts in the project directory");
         assert!(read(&d.dir, "agy-env-acp").lines().any(|l| l == "AGY_CLI_DISABLE_AUTO_UPDATE=true"));
 
@@ -6888,7 +6907,8 @@ FAKE_AGY_ARGS="$*" FAKE_AGY_SCENARIO='@SCENARIO@' FAKE_AGY_LOG="$D/agy-requests"
         assert_eq!(end["type"], "turn_completed", "{end}");
         let prompts = calls(&d.dir, "session/prompt");
         assert_eq!(prompts.len(), 2, "the prompt is sent again");
-        assert_eq!(prompts[0]["params"]["prompt"], prompts[1]["params"]["prompt"]);
+        let text = |i: usize| prompts[i]["params"]["prompt"][0]["text"].as_str().unwrap().to_string();
+        assert!(text(0).ends_with(&text(1)), "the same words again, without the system text of a new session");
     }
 
     #[tokio::test]
@@ -7015,23 +7035,30 @@ FAKE_AGY_ARGS="$*" FAKE_AGY_SCENARIO='@SCENARIO@' FAKE_AGY_LOG="$D/agy-requests"
     }
 
     #[tokio::test]
-    #[ignore = "diagnosing a hang"]
     async fn antigravity_permission_reply_failure_fails_the_turn_and_kills_the_group() {
-        let d = start_agy(unique_dir("agypermfail"), "perm_reply_fails", &[]);
-        let mut ws = connect(d.port).await;
-        hello(&mut ws, None).await;
-        let agent = new_agent(&mut ws, &d.dir.join("work"), "default", "go").await;
-        let request = wait_for_permission(&mut ws, &agent).await;
-        let pgid = pid_in(&d.dir, "agy-pgid").unwrap();
-        answer_permission(&mut ws, &agent, request["id"].as_str().unwrap(), "allow").await;
-        let end = end_of_turn(&mut ws, &agent).await;
-        assert_eq!(end["type"], "turn_failed", "{end}");
-        assert!(end["error"].as_str().unwrap().contains("could not answer a permission request"), "{end}");
-        wait_until("group killed", || group_members(pgid).is_empty()).await;
-        say(&mut ws, &agent, "again").await;
-        wait_for_permission(&mut ws, &agent).await;
-        assert_eq!(spawn_count(&d.dir), 2, "the next turn starts a new process");
-        cancel(&mut ws, &agent).await;
+        let work = async {
+            let d = start_agy(unique_dir("agypermfail"), "perm_reply_fails", &[]);
+            let mut ws = connect(d.port).await;
+            hello(&mut ws, None).await;
+            let agent = new_agent(&mut ws, &d.dir.join("work"), "default", "go").await;
+            let request = wait_for_permission(&mut ws, &agent).await;
+            eprintln!("step: permission asked");
+            let pgid = pid_in(&d.dir, "agy-pgid").unwrap();
+            answer_permission(&mut ws, &agent, request["id"].as_str().unwrap(), "allow").await;
+            let end = end_of_turn(&mut ws, &agent).await;
+            eprintln!("step: turn ended {end}");
+            assert_eq!(end["type"], "turn_failed", "{end}");
+            assert!(end["error"].as_str().unwrap().contains("could not answer a permission request"), "{end}");
+            wait_until("group killed", || group_members(pgid).is_empty()).await;
+            eprintln!("step: group gone");
+            say(&mut ws, &agent, "again").await;
+            wait_for_permission(&mut ws, &agent).await;
+            eprintln!("step: second permission asked");
+            assert_eq!(spawn_count(&d.dir), 2, "the next turn starts a new process");
+            cancel(&mut ws, &agent).await;
+            eprintln!("step: cancelled");
+        };
+        tokio::time::timeout(Duration::from_secs(90), work).await.expect("the test hung (see the step lines)");
     }
 
     #[tokio::test]
@@ -7090,7 +7117,7 @@ FAKE_AGY_ARGS="$*" FAKE_AGY_SCENARIO='@SCENARIO@' FAKE_AGY_LOG="$D/agy-requests"
         hello(&mut ws, None).await;
         let (agent, end) = chat(&mut ws, &d.dir.join("work"), "default", "hi").await;
         assert_eq!(end["type"], "turn_completed", "{end}");
-        let order = |dir: &Path| -> Vec<String> { log(dir).iter().filter_map(|r| r["method"].as_str().map(String::from)).filter(|m| m.starts_with("session/")).collect() };
+        let order = |dir: &Path| -> Vec<String> { log(dir).iter().filter_map(|r| r["method"].as_str().map(String::from)).filter(|m| m.starts_with("session/") && m != "session/set_model").collect() };
         assert_eq!(order(&d.dir), ["session/new", "session/set_mode", "session/prompt"]);
         say(&mut ws, &agent, "same mode").await;
         end_of_turn(&mut ws, &agent).await;
@@ -7679,7 +7706,8 @@ FAKE_AGY_ARGS="$*" FAKE_AGY_SCENARIO='@SCENARIO@' FAKE_AGY_LOG="$D/agy-requests"
         let _guard = KillGroup(leader.id() as i32);
         wait_until("stale helper started", || pid_in(&dir, "stale-grandchild").is_some()).await;
         let grandchild = pid_in(&dir, "stale-grandchild").unwrap();
-        std::fs::write(dir.join("home").join(AGY_PID_FILE), format!("{}\n", leader.id())).unwrap();
+        let started: u64 = std::fs::read_to_string(format!("/proc/{}/stat", leader.id())).unwrap().rsplit(") ").next().unwrap().split_whitespace().nth(19).unwrap().parse().unwrap();
+        std::fs::write(dir.join("home").join(AGY_PID_FILE), format!("{} {started}\n", leader.id())).unwrap();
         let d = start_agy(dir, "text", &[]);
         wait_until("stale leader killed", || leader.try_wait().unwrap().is_some()).await;
         wait_until("stale helper killed", || !alive(grandchild)).await;

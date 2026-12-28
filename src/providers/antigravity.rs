@@ -625,7 +625,16 @@ impl Antigravity {
         let this = self.clone();
         tokio::spawn(async move {
             let status = tokio::select! {
-                status = child.wait() => status,
+                status = child.wait() => {
+                    // The leader is gone: new work waits for the cleanup below instead of using a dead process.
+                    let mut guard = this.inner.state.lock().unwrap();
+                    let st = &mut *guard;
+                    if let Some(proc) = st.proc.as_mut().filter(|p| p.generation == generation) {
+                        proc.kill.take();
+                        st.stopping = true;
+                    }
+                    status
+                }
                 _ = &mut kill_rx => {
                     let helpers = descendants(pgid);
                     let status = tokio::join!(kill_group_with(pgid, KILL_GRACE), child.wait()).1;
@@ -719,7 +728,13 @@ impl Antigravity {
                     Some(error) => Err(error.to_string()),
                     None => Ok(msg["result"].clone()),
                 };
-                self.inner.state.lock().unwrap().pending.resolve(id, result);
+                // Close the gate before the answer is delivered, so an update that follows it on the
+                // same stream cannot slip in ahead of the turn task.
+                let mut st = self.inner.state.lock().unwrap();
+                if let Some(turn) = st.turns.values_mut().find(|t| t.prompt_id == Some(id)) {
+                    turn.accepting = false;
+                }
+                st.pending.resolve(id, result);
             }
             (None, None) => {}
         }
@@ -773,10 +788,11 @@ impl Antigravity {
         drop(guard);
         // Tools `agy` runs without asking: the guard sees them only here, after the fact (best effort).
         if let Some((paths, command)) = guarded {
-            if events::secret_in(&paths, command.as_deref(), &cwd, &home_dir(), &self.state_dir()).is_some() {
+            if let Some(hit) = events::secret_in(&paths, command.as_deref(), &cwd, &home_dir(), &self.state_dir()) {
                 crate::warn!("antigravity: stopped a tool call that names a protected path");
                 self.cancel_session(&session);
-                self.end_turn(&agent, serial, End::Failed("feiyi guard: Antigravity used a path that holds secrets, so the turn was stopped.".into()));
+                let hit: String = hit.chars().take(200).collect();
+                self.end_turn(&agent, serial, End::Failed(format!("feiyi guard: Antigravity used {hit}, which holds secrets, so the turn was stopped.")));
             }
         }
     }
@@ -964,7 +980,7 @@ impl Antigravity {
             let mut st = self.inner.state.lock().unwrap();
             match st.turns.get_mut(id).filter(|t| t.serial == serial) {
                 Some(turn) => {
-                    let accepting = turn.accepting;
+                    let accepting = turn.prompt_id.is_some();
                     turn.end_prompt();
                     accepting
                 }
@@ -1230,7 +1246,7 @@ impl Antigravity {
             (stalled.then(|| (st.turns.keys().cloned().collect::<Vec<_>>(), since)), idle || hung)
         };
         if let Some((agents, since)) = stalled {
-            crate::warn!("antigravity: no output for {} s while a turn runs", since.as_secs());
+            crate::warn!("antigravity: silent for {} s while a turn runs", since.as_secs());
             for agent in agents {
                 self.notice(&agent, "warning", &format!("Antigravity has been silent for {} s. The turn is still running; stop it if it is stuck.", since.as_secs()));
             }

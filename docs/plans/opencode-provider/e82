@@ -1,0 +1,1 @@
+| `src/usage.rs:25-37, 65, 92, 111` | `Counters.unpriced: u64` (`#[serde(default)]`): tokens booked with no reported cost. Summed in `add`. The three struct literals that build `Counters` without `..Default::default()` gain the field: `since` (`:65`, set to 0), `claude_sample` (`:92`) and `codex_sample` (`:111`), plus every `Counters { .. }` literal in the usage tests. |

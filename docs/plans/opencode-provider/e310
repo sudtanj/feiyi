@@ -1,0 +1,1 @@
+| `mcp_server.rs:372` | `"waitingForClaudeSlot": crate::manager::cli_of(&r.provider) == "claude" && ...` (was `r.provider != "codex"`, which is wrong for OpenCode; `cli_of` is already `pub(crate)`). |

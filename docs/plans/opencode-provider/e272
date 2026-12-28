@@ -1,0 +1,1 @@
+| 357 | `shutdown` (the async `run` tail, after `self.codex.shutdown()`): call `self.opencode.shutdown()`, then poll `self.opencode.is_stopping()` every 50 ms for up to 3 s so the SIGKILL escalation finishes before the daemon exits. Returns early when the group is already gone. |

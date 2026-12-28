@@ -1,0 +1,3 @@
+- Counters literals: `unpriced` is added to the three constructors named in section 2 (`since` sets 0, `claude_sample`, `codex_sample`) and to the test literals; the file compiles with `#[serde(default)]` so an existing `usage.json` loads.
+- `Ledger::record` for `Sample::Step` books into `days`, `agent.total` and `spent`, then returns before `agent.key = key; agent.cursor = current;`. Test: record a Claude sample (cursor set), then a Step, then the next Claude sample; the Claude delta is computed against the first sample's cursor and the Step is not counted twice.
+- Invariants 1, 2, 5, 6 and 11 as loops.

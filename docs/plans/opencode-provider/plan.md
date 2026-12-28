@@ -73,13 +73,14 @@ HTTP client (lead decision 1): `Cargo.toml` has no HTTP client and the plan adds
 | `Cargo.toml:5` | Description string. No dependency change. |
 | `src/main.rs:47, 62-65` | `mod http1;`; HELP title names OpenCode; two new variable lines. |
 | `src/config.rs:32, 57, 185-194` | Five fields: `opencode_bin`, `opencode_idle`, `opencode_max_active`, `opencode_keep_warm`, `opencode_port: Option<u16>`, with a pure `parse_port`. |
-| `src/push.rs:160-211` | `request_via` calls `http1::exchange` and `http1::parse_response`; `parse_response` and `dechunk` stay as thin re-exports so the existing tests at `:244-289` pass unchanged. A cut-off body still returns whole chunks for push (a `Truncation::KeepWhole` argument); OpenCode passes `Truncation::Error`. |
+| `src/push.rs:160-211` | `request_via` calls `http1::exchange` and `http1::parse_response` in `Truncation::KeepWhole` mode and keeps its signature and semantics: a missing TLS close_notify is tolerated, and a read that fails after data arrived returns the bytes read so far; the cap truncates instead of erroring. `parse_response(&[u8]) -> Result<(u16, String), String>` and `dechunk(&str) -> String` stay as thin wrappers with their old signatures, so the callers at `usage.rs:233`, `backup.rs:445` and `graph/hook.rs:134` and the tests at `:244-289` (including `a_response_cut_off_mid_chunk_keeps_only_whole_chunks`) are untouched. Only `Truncation::Error`, used by OpenCode, fails on a cut-off stream. |
+| `src/usage.rs:233`, `src/backup.rs:445`, `src/graph/hook.rs:134` | No edit; listed because they call `push::get`, `push::request` or `parse_response` and must keep compiling and behaving the same. |
 | `src/guard.rs:25` | `SECRET_PATHS` gains OpenCode's `auth.json`: `/.local/share/opencode/auth.json` and `/opencode/auth.json` (covers `XDG_DATA_HOME`). Add a test beside the existing guard tests. |
 | `src/providers/mod.rs:4-7` | `pub mod opencode; pub mod opencode_events; pub mod opencode_http;` |
 | `src/providers/mod.rs:29-51` | New variant `CliStopped { cli: &'static str }`. |
 | `src/providers/mod.rs:62-77, 139-141` | `opencode_modes()`, `default_mode`, three-arm `modes_for`, `is_supported`. |
 | `src/providers/mod.rs:250-262` | Tests (AC 1, AC 2). |
-| `src/usage.rs:25-37` | `Counters.unpriced: u64` (`#[serde(default)]`): tokens booked with no reported cost. Summed in `add`; zero in `since`. |
+| `src/usage.rs:25-37, 65, 92, 111` | `Counters.unpriced: u64` (`#[serde(default)]`): tokens booked with no reported cost. Summed in `add`. The three struct literals that build `Counters` without `..Default::default()` gain the field: `since` (`:65`, set to 0), `claude_sample` (`:92`) and `codex_sample` (`:111`), plus every `Counters { .. }` literal in the usage tests. |
 | `src/usage.rs:78-82` | `Sample::Step { model: String, counters: Counters }` with `unpriced` set when the part carried no `cost`. |
 | `src/usage.rs:290-312` | `Ledger::record` branch for `Sample::Step`: book as is, no LiteLLM pricing, leave `key` and `cursor` alone. |
 | `src/usage.rs:~440` (`model_reports`) | When a model's `unpriced > 0` and its cost is 0, add a detail row `Cost: no cost reported`. The numeric balances stay. |
@@ -196,7 +197,7 @@ pub fn permission_verdict(permission: &str, patterns: &[String], command: Option
 #[derive(Clone)] pub struct OpenCode { inner: Arc<Inner> }
 impl OpenCode {
     pub fn new(cfg: Config, events: EventTx) -> OpenCode;          // loads the disk cache; sweeps a stale pid file
-    pub fn is_running(&self) -> bool;
+    pub fn is_running(&self) -> bool;                              // true while stopping, until the group is confirmed gone
     pub fn is_stopping(&self) -> bool;                              // SIGTERM sent, group not yet confirmed gone
     pub async fn run_turn(&self, spec: AgentSpec, text: String) -> Result<(), String>;
     pub async fn interrupt(&self, agent_id: &str);
@@ -269,7 +270,7 @@ Rule: `cli_of` and `cli_label` become three-way `match`es over `&'static str`. E
 | 191 | New field `opencode_warm_at: Option<Instant>`. |
 | 272-273 | `OpenCode::new(cfg.clone(), events_tx.clone())`; `auto` list adds `cfg.opencode_max_active`. |
 | 278 | Struct literal gains `opencode`, `opencode_warm_at: None`. |
-| 357 | `shutdown`: also `self.opencode.shutdown()`, and give the group kill up to 3 s before the daemon exits. |
+| 357 | `shutdown` (the async `run` tail, after `self.codex.shutdown()`): call `self.opencode.shutdown()`, then poll `self.opencode.is_stopping()` every 50 ms for up to 3 s so the SIGKILL escalation finishes before the daemon exits. Returns early when the group is already gone. |
 | 363 | `housekeeping`: also `self.opencode.reap()`. |
 | 395-416 | `keep_warm` startup: replace `if cli == "claude" { codex.set_allowed(false); codex.shutdown() }` with `self.hand_machine_to(cli)`. The adoption block at 412-416 also adopts a running OpenCode: `else if self.opencode.is_running() { Some("opencode") }`. |
 | 418-428 | New `Some("opencode")` arm: `cfg.opencode_keep_warm && !self.strained() && !self.opencode.is_running() && due(self.opencode_warm_at) && binary_available(&cfg.opencode_bin)` then `tokio::spawn(opencode.warm_up())`, warning on failure. Line 431: the Claude warm-up condition adds `&& !self.opencode.is_running()`. |
@@ -278,7 +279,8 @@ Rule: `cli_of` and `cli_label` become three-way `match`es over `&'static str`. E
 | 781-787 (`slots`) | `match cli { "codex" => cfg.codex_max_active, "opencode" => cfg.opencode_max_active, _ => cfg.claude_max_live }`. |
 | 863-867 | `codex_may_start` returns `may_start(self.active_cli, "codex")`; add `opencode_may_start` the same way. Pure `fn may_start(active: Option<&str>, cli: &str) -> bool`: for `"codex"` it is `!matches!(active, Some("claude") \| Some("opencode"))` (the old test `!= Some("claude")` would let Codex listing start while OpenCode is active); for `"opencode"` it is `active == Some("opencode")` (D4). |
 | 870-888 | `switch_cli`: first line becomes `self.hand_machine_to(cli)`; add `self.opencode_warm_at = None`. |
-| new, after `switch_cli` | `fn hand_machine_to(&mut self, cli: &'static str)`: `if cli != "claude" { self.claude.shutdown(); }`; `self.codex.set_allowed(cli == "codex"); if cli != "codex" { self.codex.shutdown(); }`; `self.opencode.set_allowed(cli == "opencode"); if cli != "opencode" { self.opencode.shutdown(); }`. Block first, then stop. `shutdown()` on OpenCode starts the group kill (L5). In `pump`, right after `hand_machine_to(cli)`, `if cli != "opencode" && self.opencode.is_stopping() { break; }`: the next CLI does not start until the old process group is gone. |
+| new, after `switch_cli` | `fn hand_machine_to(&mut self, cli: &'static str)`: `if cli != "claude" { self.claude.shutdown(); }`; `self.codex.set_allowed(cli == "codex"); if cli != "codex" { self.codex.shutdown(); }`; `self.opencode.set_allowed(cli == "opencode"); if cli != "opencode" { self.opencode.shutdown(); }`. Block first, then stop. `shutdown()` on OpenCode starts the group kill (L5). In `pump` (744), at the top of each loop iteration, after the front agent's `cli` is known and outside the `active_cli != Some(cli)` block: `if cli != "opencode" && self.opencode.is_stopping() { break; }`. It must sit outside that block because `switch_cli` sets `active_cli` before the group is gone, so a later iteration or call would otherwise skip the check. `OpenCode::is_running()` returns true while stopping, so the Codex warm-up (`manager.rs:420`), the Claude warm-up condition (`:431`, which already has `!self.opencode.is_running()`), `send_ready` and `keep_warm` cannot start Claude or Codex during the stop. |
+| `manager.rs:952` | `start_compaction`: `let command = if provider == "codex" { COMPACT_COMMAND } else { CLAUDE_COMPACT_COMMAND }` gets a guard: `if provider == "opencode" { return; }` at the top of the function, so OpenCode is never sent a Claude-style compact command. |
 | `handle_event` (~1470) | New arm `ProviderEvent::CliStopped { .. } => self.pump()`. `other_event_agent` (88-103) gets `CliStopped { .. } => None`. Without the wake, the queued turn would wait for the next 2 s housekeeping tick. |
 | `update_capacity` (~798) | `peak_mb` passed to `capacity.update` becomes `self.claude.peak_rss_mb().max(self.opencode.rss_mb())` while OpenCode is the active CLI, so a heavy server lowers `auto` capacity (L9). `slots("opencode")` on `auto` uses `capacity.limit()`, which was sized from Claude's figure and may under-allow; accepted, not changed (L10). |
 | new, after `run_codex` (890-902) | `fn run_opencode(&mut self, spec, text)`: same shape as `run_codex` without the compact branch. |
@@ -287,7 +289,7 @@ Rule: `cli_of` and `cli_label` become three-way `match`es over `&'static str`. E
 | 1448-1458 | `cancel`: replace `is_codex` with a match; OpenCode spawns `opencode.interrupt(&id)` like Codex. |
 | 1677 | `switch_provider` models: `match provider { "codex" => codex.cached_models(), "opencode" => opencode.cached_models(), _ => Some(claude_models()) }`. |
 | 1702, 1724 | Add `self.opencode.abandon(agent_id)` beside `self.codex.abandon(agent_id)`. |
-| 1790-1793 | `retryable_error` PERMANENT list: add `"pick another model"` and `"paseo_opencode_port"` (array length 12 to 14). The "no provider connected" message already contains `not connected`, which is permanent, so `"auth login"` is not added. Without these, an unknown model and a busy fixed port are retried three times. Add `"not connected"` too (length 15). |
+| 1790-1793 | `retryable_error` PERMANENT list: add `"pick another model"` and `"paseo_opencode_port"` (array length 12 to 14). `"login"` already matches "auth login", so the no-provider message is permanent. Do not add `"not connected"`: it would make `ENOTCONN` permanent for Claude and Codex. Without these two phrases an unknown model and a busy fixed port are retried three times. |
 | 1875-1878, 1937-1941 | Tests: add the new `equivalent_mode` rows; `cli_of("opencode") == "opencode"`; `cli_label("opencode") == "OpenCode"`; new `may_start` table test. |
 
 ### 4.2 Other files
@@ -307,7 +309,7 @@ Rule: `cli_of` and `cli_label` become three-way `match`es over `&'static str`. E
 | `rpc_ext.rs:597` | `USAGE_SOURCES: [(&str,&str); 3]` adds `("opencode", "OpenCode")`. |
 | `mcp_server.rs:31, 149` | `INSTRUCTIONS` and the `agent_processes` tool description mention the OpenCode server next to the Claude and Codex processes. Tool names do not change. |
 | `mcp_server.rs:424, 496, 590-650` | `debug_processes` gains `"opencode": self.opencode.debug_status()`; the config echo gains `opencode {bin, maxActive, keepWarm, idleSecs, port}` (no password, no key); `add_proc_info` enriches `opencode` with `descendants`, `rssMb`, `threads` and `fds` (count of `/proc/<pid>/fd`). `daemon_status` adds the stall warning from section 3.3. |
-| `mcp_server.rs:372` | `"waitingForClaudeSlot": r.provider == "claude" && ...` (was `!= "codex"`, which would be wrong for OpenCode). |
+| `mcp_server.rs:372` | `"waitingForClaudeSlot": crate::manager::cli_of(&r.provider) == "claude" && ...` (was `r.provider != "codex"`, which is wrong for OpenCode; `cli_of` is already `pub(crate)`). |
 | `schedules.rs:177` | Error text. |
 
 ## 5. Event mapping
@@ -388,7 +390,7 @@ The `mcp` object is empty (`{}`) when `PASEO_ZILONG_MCP_URL` is unset, and `head
 
 Each step leaves the tree compiling. Unused-code warnings are expected until step 7 wires the adapter in (the crate is a binary; CI does not use `-D warnings`). Nobody runs cargo; write the unit tests with the code and let CI run them. Match the surrounding Rust style: one-line closures, `crate::log!` and `crate::warn!`, no narrating comments. Property-style tests are deterministic loops with a xorshift generator; no new dev-dependency.
 
-Parallelism: step 1 first. Steps 2, 4 and 5 run in parallel after it. Step 3 needs 2. Step 6 needs 1 to 5. Step 7 needs 6. Step 8 needs 7. Step 9 needs 8. Step 10 can start once step 7 is merged.
+Parallelism: step 1 first. Steps 2, 4 and 5 may run in parallel after it only if they touch distinct lines: steps 3 and 4 both add `pub mod` lines to `providers/mod.rs`, and steps 4 and 5 both edit `guard.rs` (step 4 the `pub(crate)` visibility, step 5 `SECRET_PATHS`), so either run those steps in sequence or give each its own lines and rebase before merging. Step 3 needs 2. Step 6 needs 1 to 5. Step 7 needs 6. Step 8 needs 7. Step 9 needs 8. Step 10 can start once step 7 is merged.
 
 ### Step 1: configuration and the new event variant
 
@@ -404,7 +406,7 @@ Acceptance:
 - The tests at `push.rs:244-289` pass unchanged, including the cut-off chunk (kept with `Truncation::KeepWhole`), the `;ext=1` extension, `Chunked` in mixed case, a 204 with no body.
 - New tests: head over 64 KiB is an error; status line `HTTP/1.1 20` and `FOO 200` are errors; a bare LF inside the head is an error; a NUL in the head is an error; `Content-Length` plus `Transfer-Encoding` is an error; two `Content-Length` headers are an error; `Content-Length: abc` is an error; chunk size `ffffffffffffffffff` (17 digits) is an error; chunk size larger than the remaining cap is an error; `Truncation::Error` turns a cut-off chunk into an error; `exchange` against a loopback `TcpListener` stops reading at the cap and returns an error instead of buffering a 20 MiB body, and times out on a silent server.
 - `build_request` rejects `\r`, `\n` and NUL in method, path and each header name and value, and writes `Host: 127.0.0.1:<port>` and `Connection: close`.
-Constraints: no new dependency; no behaviour change for push except the hardening that its tests allow. Decoding to text is lossy and happens in the caller.
+Constraints: no new dependency; no behaviour change for push. `Truncation::KeepWhole` returns the whole chunks decoded so far (or, for a plain body, the bytes read so far) when the stream is cut off or the read fails after data arrived, and truncates at the cap instead of erroring. `Truncation::Error` fails in those cases. "Remaining cap" in the chunk-size check means `max_body` minus the bytes already produced, never the bytes still buffered. Decoding to text is lossy and happens in the caller. Add a test that the old `request_via` behaviours hold through the wrapper: a server that closes without `close_notify` still yields the data.
 
 ### Step 3: `opencode_http.rs` (needs step 2)
 
@@ -433,6 +435,8 @@ Acceptance, one unit test per row of the section 5 table, plus:
 - AC 39 to 42: two distinct `step-finish` parts add; the same part id twice counts once; missing `tokens.cache` and `cost` give zeros, no panic, and set `unpriced`; a reported `cost: 0` books cost 0 with `unpriced` 0 and the cost is not replaced by a LiteLLM price (set a price for the model name and assert 0); reasoning adds to `output`; a card for a model with `unpriced > 0` and cost 0 carries "no cost reported".
 - `build_models` (fixtures marked "shape unverified"): both `models` as an object keyed by id and as an array parse; a provider not connected with source other than `api` is excluded; label shows both names; `/config` default marks one model, else the first; `openrouter/anthropic/claude-x` survives; empty input gives `[]`.
 - `split_model`, `parse_cache`, `delivered`, `unwrap_event` (envelope returns the directory) as in the table of section 10.
+- Counters literals: `unpriced` is added to the three constructors named in section 2 (`since` sets 0, `claude_sample`, `codex_sample`) and to the test literals; the file compiles with `#[serde(default)]` so an existing `usage.json` loads.
+- `Ledger::record` for `Sample::Step` books into `days`, `agent.total` and `spent`, then returns before `agent.key = key; agent.cursor = current;`. Test: record a Claude sample (cursor set), then a Step, then the next Claude sample; the Claude delta is computed against the first sample's cursor and the Step is not counted twice.
 - Invariants 1, 2, 5, 6 and 11 as loops.
 Constraints: no I/O, no async. Unknown shapes are skipped, never a panic. Every map has the bound in 3.2.
 
@@ -473,8 +477,8 @@ Acceptance (AC 1, 2, 15 to 18 at unit level):
 - `is_supported("opencode")` true, `is_supported("gemini")` false; modes exactly `build`, `plan`, `bypassPermissions`; default `build`; the bypass description reads "Never ask (dangerous)".
 - `cli_of`, `cli_label`, `equivalent_mode`, `may_start` tests as in 4.1.
 - `retryable_error("No OpenCode provider is connected. Run opencode auth login")` is false; `retryable_error("Pick another model from the list")` is false; `retryable_error("OpenCode server exited")` is true.
-- `pump` leaves the next CLI waiting while `opencode.is_stopping()` (test the pure decision function).
-- The PR text pastes `rg 'cli == "codex"|== "codex"' src` and explains each remaining hit.
+- `pump` leaves the next CLI waiting while `opencode.is_stopping()`, and the check runs on every loop iteration, also when `active_cli` already equals the new CLI (test the pure decision function with `active_cli = Some("claude")` and a stopping OpenCode). `is_running()` is true while stopping. `Manager::shutdown` waits for `is_stopping()` to clear, at most 3 s (test with an injected fake).
+- The PR text pastes `rg '"codex"' src` and explains each remaining hit.
 Constraints: `hand_machine_to` is the only place that stops another CLI. `switch_cli` still runs only with `running.is_empty()`. Do not touch `claude.rs`. An OpenCode turn never reaches the Claude pool.
 
 ### Step 8: RPC, status and monitoring wiring

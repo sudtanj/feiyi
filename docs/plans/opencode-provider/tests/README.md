@@ -80,3 +80,9 @@ Also: `http1::*` (hardening, push wrapper tests in `push.rs`), `opencode_http::s
 - The pid file name and format are assumed (`home/opencode.pid`, decimal pid); see `OPENCODE_PID_FILE` in `tests/e2e.rs`.
 - Plan conflicts found: section 10 (AC 6) says the neutral cwd is `home/opencode-cwd`, D17 says `<runtime dir>/feiyi-opencode-<uid>` outside the state dir (the tests follow D17); the plan's `opencode_env` test says "first fourteen names" but lists fifteen (the tests allow fifteen).
 - No real OpenCode ran: every shape in the fake is the plan's guess (plan section 12).
+
+## Status after steps 1 to 5
+
+Pasted and deleted from this directory: `http1.rs`, `push.rs`, `opencode_http.rs`, `opencode_events.rs`, `usage.rs`, `guard.rs`, `mcp.rs`, and `config.rs` except `the_readme_lists_the_five_variables_with_their_defaults`, which stays in `config.rs` here until step 10 adds the README rows. Left: `opencode.rs`, `manager.rs`, `providers_mod.rs`.
+
+`redact` lives in `providers/opencode_http.rs` (the client needs it in step 3), so the `redact_*` tests in `opencode.rs` need `use super::opencode_http::redact;` in the adapter module.

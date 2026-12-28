@@ -4506,7 +4506,6 @@ FAKE_OPENCODE_ARGS="$*" FAKE_OPENCODE_SCENARIO='@SCENARIO@' FAKE_OPENCODE_LOG="$
         wait_until("cache rebuilt", || serde_json::from_str::<Value>(&read(&d.dir.join("home"), "opencode-models.json")).is_ok_and(|v| v.as_array().is_some_and(|a| a.len() == 4))).await;
     }
 
-    #[tokio::test]
     /// Failure-mode table: the provider call fails. The turn fails with the server's text and the disk cache is kept.
     #[tokio::test]
     async fn opencode_provider_list_error_fails_the_turn_and_keeps_the_cache() {
@@ -4531,6 +4530,7 @@ FAKE_OPENCODE_ARGS="$*" FAKE_OPENCODE_SCENARIO='@SCENARIO@' FAKE_OPENCODE_LOG="$
         assert_eq!(std::fs::read_to_string(&cache).unwrap(), before, "a failed fetch does not touch the cache");
     }
 
+    #[tokio::test]
     async fn opencode_no_provider_connected_fails_with_auth_login_text() {
         let d = start_opencode(unique_dir("ocnoprov"), "no_provider", false, &[("PASEO_RETRY_MAX", "2"), ("PASEO_RETRY_BASE_SECS", "1")]);
         let mut ws = connect(d.port).await;
@@ -4980,7 +4980,6 @@ FAKE_OPENCODE_ARGS="$*" FAKE_OPENCODE_SCENARIO='@SCENARIO@' FAKE_OPENCODE_LOG="$
         assert!(items.iter().any(|i| i["type"] == "tool_call" && i["callId"] == "call_p" && i["status"] == "completed"), "{items:?}");
     }
 
-    #[tokio::test]
     /// Failure-mode table: a server without the current reply route gets the legacy route, once.
     #[tokio::test]
     async fn opencode_reply_falls_back_to_the_legacy_route_on_404() {
@@ -4999,6 +4998,7 @@ FAKE_OPENCODE_ARGS="$*" FAKE_OPENCODE_SCENARIO='@SCENARIO@' FAKE_OPENCODE_LOG="$
         assert!(items.iter().any(|i| i["type"] == "tool_call" && i["callId"] == "call_p" && i["status"] == "completed"), "{items:?}");
     }
 
+    #[tokio::test]
     async fn opencode_permission_deny_continues_and_tool_fails() {
         let d = start_opencode(unique_dir("ocdeny"), "permission", false, &[]);
         let mut ws = connect(d.port).await;

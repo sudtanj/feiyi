@@ -4506,7 +4506,7 @@ FAKE_OPENCODE_ARGS="$*" FAKE_OPENCODE_SCENARIO='@SCENARIO@' FAKE_OPENCODE_LOG="$
         wait_until("cache rebuilt", || serde_json::from_str::<Value>(&read(&d.dir.join("home"), "opencode-models.json")).is_ok_and(|v| v.as_array().is_some_and(|a| a.len() == 4))).await;
     }
 
-    /// Failure-mode table: the provider call fails. The turn fails with the server's text and the disk cache is kept.
+    /// Failure-mode table: the provider call fails. The list is served from the disk copy, the turn fails, the cache is kept.
     #[tokio::test]
     async fn opencode_provider_list_error_fails_the_turn_and_keeps_the_cache() {
         let d = start_opencode(unique_dir("ocprovfail"), "text", false, &[]);
@@ -4522,7 +4522,7 @@ FAKE_OPENCODE_ARGS="$*" FAKE_OPENCODE_SCENARIO='@SCENARIO@' FAKE_OPENCODE_LOG="$
         let mut ws = connect(d.port).await;
         hello(&mut ws, None).await;
         let listed = rpc(&mut ws, json!({ "type": "list_provider_models_request", "requestId": "lm", "provider": "opencode" }), "list_provider_models_response").await;
-        assert!(listed["error"].is_string(), "the app sees an error, not a silent empty list: {listed}");
+        assert_eq!(listed["models"].as_array().map(|m| m.len()), Some(4), "the list comes from the disk copy while the server is down on /provider: {listed}");
         let agent = new_agent(&mut ws, &d.dir.join("work2"), "build", "hi").await;
         let end = end_of_turn(&mut ws, &agent).await;
         assert_eq!(end["type"], "turn_failed", "{end}");

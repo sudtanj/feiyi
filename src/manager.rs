@@ -69,7 +69,7 @@ impl CliHandle for Codex {
     fn shutdown(&self) { Codex::shutdown(self) }
     fn reap(&self) { Codex::reap(self) }
     fn is_running(&self) -> bool { Codex::is_running(self) }
-    fn is_stopping(&self) -> bool { false }
+    fn is_stopping(&self) -> bool { Codex::is_stopping(self) }
     fn abandon(&self, agent_id: &str) { Codex::abandon(self, agent_id) }
     fn rss_mb(&self) -> u64 { 0 }
 }
@@ -2292,6 +2292,18 @@ mod tests {
         opencode.running.store(true, std::sync::atomic::Ordering::SeqCst);
         opencode.shutdown();
         assert!(must_wait_for_stopping("codex", &rows), "now opencode is stopping");
+    }
+
+    #[test]
+    fn a_stopping_codex_holds_back_opencode_until_cli_stopped() {
+        let codex = Stub::new();
+        let rows = vec![Cli::stub("claude", Stub::new()), Cli::stub("codex", codex.clone()), Cli::stub("opencode", Stub::new())];
+        codex.running.store(true, std::sync::atomic::Ordering::SeqCst);
+        codex.shutdown();
+        assert!(must_wait_for_stopping("opencode", &rows) && must_wait_for_stopping("claude", &rows));
+        assert_eq!(other_event_agent(&ProviderEvent::CliStopped { cli: "codex" }), None, "CliStopped wakes the queue without naming an agent");
+        codex.stopping.store(false, std::sync::atomic::Ordering::SeqCst);
+        assert!(!must_wait_for_stopping("opencode", &rows));
     }
 
     #[test]

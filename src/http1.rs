@@ -1,4 +1,180 @@
-// Goes into src/http1.rs (new file, step 2). Signatures are the ones in plan section 3.1.
+//! HTTP/1.1 pieces shared by push.rs (HTTPS to Expo, Turso, LiteLLM) and the
+//! OpenCode client (plain HTTP on loopback): request building, response
+//! parsing with hard limits, and a one-shot exchange over any stream.
+
+use std::time::Duration;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+
+const HEAD_CAP: usize = 64 * 1024;
+
+/// What to do with a response that ends early or runs past the body cap.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Truncation {
+    /// Keep the whole chunks (or bytes) that arrived and cut at the cap.
+    KeepWhole,
+    /// Fail.
+    Error,
+}
+
+pub struct Head {
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    pub body_start: usize,
+}
+
+fn status_code(line: &str) -> Option<u16> {
+    let mut parts = line.strip_prefix("HTTP/1.")?.splitn(3, ' ');
+    let (minor, code) = (parts.next()?, parts.next()?);
+    let digits = |s: &str, n: usize| s.len() == n && s.bytes().all(|b| b.is_ascii_digit());
+    if !digits(minor, 1) || !digits(code, 3) {
+        return None;
+    }
+    code.parse().ok()
+}
+
+/// Parse the status line and headers; the head must end within 64 KiB.
+pub fn split_head(raw: &[u8]) -> Result<Head, String> {
+    let window = &raw[..raw.len().min(HEAD_CAP + 4)];
+    let end = window.windows(4).position(|w| w == b"\r\n\r\n").ok_or("malformed HTTP response")?;
+    let head = &raw[..end];
+    if head.contains(&0) {
+        return Err("NUL byte in the response head".into());
+    }
+    if head.iter().enumerate().any(|(i, b)| *b == b'\n' && (i == 0 || head[i - 1] != b'\r')) {
+        return Err("bare line feed in the response head".into());
+    }
+    let text = String::from_utf8_lossy(head);
+    let mut lines = text.split("\r\n");
+    let status = lines.next().and_then(status_code).ok_or("malformed status line")?;
+    let headers = lines
+        .map(|l| l.split_once(':').map(|(k, v)| (k.trim().to_string(), v.trim().to_string())).ok_or("malformed header line"))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(Head { status, headers, body_start: end + 4 })
+}
+
+fn header_values<'a>(headers: &'a [(String, String)], name: &'a str) -> impl Iterator<Item = &'a str> {
+    headers.iter().filter(move |(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str())
+}
+
+pub fn parse_response(raw: &[u8], max_body: u64, t: Truncation) -> Result<(u16, Vec<u8>), String> {
+    let head = split_head(raw)?;
+    let chunked = header_values(&head.headers, "transfer-encoding").any(|v| v.to_ascii_lowercase().contains("chunked"));
+    let lengths: Vec<&str> = header_values(&head.headers, "content-length").collect();
+    if lengths.len() > 1 || (chunked && !lengths.is_empty()) {
+        return Err("conflicting Content-Length and Transfer-Encoding".into());
+    }
+    let length = match lengths.first() {
+        Some(v) if !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()) => Some(v.parse::<u64>().map_err(|_| "bad Content-Length")?),
+        Some(_) => return Err("bad Content-Length".into()),
+        None => None,
+    };
+    let body = &raw[head.body_start..];
+    if chunked {
+        return Ok((head.status, dechunk(body, max_body, t)?));
+    }
+    let body = match length {
+        Some(n) if body.len() as u64 >= n => &body[..n as usize],
+        Some(_) if t == Truncation::Error => return Err("response cut off".into()),
+        _ => body,
+    };
+    if body.len() as u64 <= max_body {
+        return Ok((head.status, body.to_vec()));
+    }
+    match t {
+        Truncation::Error => Err("response over the size limit".into()),
+        Truncation::KeepWhole => Ok((head.status, body[..max_body as usize].to_vec())),
+    }
+}
+
+fn cut_off(out: Vec<u8>, t: Truncation) -> Result<Vec<u8>, String> {
+    match t {
+        Truncation::KeepWhole => Ok(out),
+        Truncation::Error => Err("response cut off".into()),
+    }
+}
+
+/// Decode a chunked body of at most `max_body` bytes in total.
+pub fn dechunk(mut rest: &[u8], max_body: u64, t: Truncation) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    loop {
+        let Some(eol) = rest.windows(2).position(|w| w == b"\r\n") else { return cut_off(out, t) };
+        let line = std::str::from_utf8(&rest[..eol]).map_err(|_| "bad chunk size")?;
+        let digits = line.split(';').next().unwrap_or("").trim();
+        if digits.is_empty() || digits.len() > 16 || !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err("bad chunk size".into());
+        }
+        let size = u64::from_str_radix(digits, 16).map_err(|_| "bad chunk size")?;
+        if size > max_body - out.len() as u64 {
+            return Err("chunk larger than the body limit".into());
+        }
+        if size == 0 {
+            return Ok(out);
+        }
+        let size = usize::try_from(size).map_err(|_| "bad chunk size")?;
+        let data = &rest[eol + 2..];
+        if data.len() < size {
+            return cut_off(out, t);
+        }
+        out.extend_from_slice(&data[..size]);
+        match &data[size..] {
+            [b'\r', b'\n', tail @ ..] => rest = tail,
+            tail if tail.len() < 2 && b"\r\n".starts_with(tail) => return cut_off(out, t),
+            _ => return Err("chunk not followed by CRLF".into()),
+        }
+    }
+}
+
+/// `host` is written as is (`name` or `ip:port`). Every value must be free of CR, LF and NUL.
+pub fn build_request(method: &str, path: &str, host: &str, headers: &[(&str, &str)], body: Option<&[u8]>) -> Result<Vec<u8>, String> {
+    let clean = |s: &str| !s.bytes().any(|b| matches!(b, b'\r' | b'\n' | 0));
+    let plain = [method, path, host].iter().all(|s| clean(s)) && headers.iter().all(|(k, v)| clean(k) && clean(v));
+    if !plain {
+        return Err("CR, LF or NUL in the request".into());
+    }
+    let mut out = format!("{method} {path} HTTP/1.1\r\nHost: {host}\r\n");
+    for (k, v) in headers {
+        out.push_str(&format!("{k}: {v}\r\n"));
+    }
+    if let Some(body) = body {
+        out.push_str(&format!("Content-Length: {}\r\n", body.len()));
+    }
+    out.push_str("Connection: close\r\n\r\n");
+    let mut out = out.into_bytes();
+    out.extend_from_slice(body.unwrap_or_default());
+    Ok(out)
+}
+
+/// Write `request`, then read until EOF, never holding more than `max` body bytes plus the head.
+pub async fn exchange<S: AsyncRead + AsyncWrite + Unpin>(s: &mut S, request: &[u8], max: u64, timeout: Duration) -> Result<Vec<u8>, String> {
+    exchange_with(s, request, max, timeout, Truncation::Error).await
+}
+
+/// `exchange` with the push.rs rules for `KeepWhole`: stop quietly at the cap, and a read that
+/// fails after data arrived (a TLS peer that skips close_notify) keeps what was read.
+pub async fn exchange_with<S: AsyncRead + AsyncWrite + Unpin>(s: &mut S, request: &[u8], max: u64, timeout: Duration, t: Truncation) -> Result<Vec<u8>, String> {
+    let work = async {
+        s.write_all(request).await.map_err(|e| e.to_string())?;
+        // Large bodies leave TLS records buffered once the socket fills; without a flush
+        // the server waits for the rest of the body while we wait for its reply.
+        s.flush().await.map_err(|e| e.to_string())?;
+        let limit = max.saturating_add(HEAD_CAP as u64);
+        let mut raw = Vec::new();
+        let mut buf = [0u8; 16 * 1024];
+        loop {
+            match s.read(&mut buf).await {
+                Ok(0) => return Ok(raw),
+                Ok(n) => raw.extend_from_slice(&buf[..n]),
+                Err(_) if t == Truncation::KeepWhole && !raw.is_empty() => return Ok(raw),
+                Err(e) => return Err(e.to_string()),
+            }
+            if raw.len() as u64 > limit {
+                return if t == Truncation::KeepWhole { Ok(raw) } else { Err("response over the size limit".into()) };
+            }
+        }
+    };
+    tokio::time::timeout(timeout, work).await.map_err(|_| "timed out".to_string())?
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -168,6 +344,7 @@ mod tests {
         let request = build_request("GET", "/", &format!("127.0.0.1:{port}"), &[], None).unwrap();
         let result = exchange(&mut s, &request, 1 << 20, Duration::from_secs(10)).await;
         assert!(result.is_err(), "a 20 MiB body over a 1 MiB cap is an error");
+        drop(s);
         let _ = server.await;
     }
 

@@ -15,6 +15,7 @@ mod files;
 mod filewatch;
 mod git_actions;
 mod graph;
+mod http1;
 mod guard;
 mod limits;
 mod manager;

@@ -7,6 +7,8 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use crate::http1::{self, Truncation};
+#[cfg(test)]
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 const LEASE_MS: u64 = 48 * 60 * 60 * 1000;
@@ -164,45 +166,28 @@ async fn request_via(port: u16, tls_config: std::sync::Arc<rustls::ClientConfig>
         let name = rustls::pki_types::ServerName::try_from(host.to_string()).map_err(|e| e.to_string())?;
         let mut tls = tokio_rustls::TlsConnector::from(tls_config).connect(name, tcp).await.map_err(|e| e.to_string())?;
         let agent = format!("feiyi/{}", env!("CARGO_PKG_VERSION"));
-        let request = match body {
-            Some(body) => format!(
-                "{method} {path} HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\nAccept: application/json\r\nUser-Agent: {agent}\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
-            ),
-            None => format!("{method} {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: {agent}\r\n{headers}Connection: close\r\n\r\n"),
-        };
-        tls.write_all(request.as_bytes()).await.map_err(|e| e.to_string())?;
-        // Large bodies leave TLS records buffered once the socket fills; without a flush
-        // the server waits for the rest of the body while we wait for its reply.
-        tls.flush().await.map_err(|e| e.to_string())?;
-        let mut raw = Vec::new();
-        // Servers may skip TLS close_notify on Connection: close; keep what arrived.
-        let _ = (&mut tls).take(max).read_to_end(&mut raw).await;
-        parse_response(&raw)
+        let mut lines = Vec::new();
+        if body.is_some() {
+            lines.extend([("Content-Type", "application/json"), ("Accept", "application/json")]);
+        }
+        lines.push(("User-Agent", agent.as_str()));
+        lines.extend(headers.split("\r\n").filter_map(|l| l.split_once(':')).map(|(k, v)| (k, v.trim())));
+        let request = http1::build_request(method, path, host, &lines, body.map(str::as_bytes))?;
+        let raw = http1::exchange_with(&mut tls, &request, max, timeout, Truncation::KeepWhole).await?;
+        let (status, body) = http1::parse_response(&raw, max, Truncation::KeepWhole)?;
+        Ok((status, String::from_utf8_lossy(&body).into_owned()))
     };
     tokio::time::timeout(timeout, work).await.map_err(|_| "timed out".to_string())?
 }
 
 pub(crate) fn parse_response(raw: &[u8]) -> Result<(u16, String), String> {
-    let text = String::from_utf8_lossy(raw);
-    let (head, body) = text.split_once("\r\n\r\n").ok_or("malformed HTTP response")?;
-    let status = head.split_whitespace().nth(1).and_then(|s| s.parse().ok()).ok_or("malformed status line")?;
-    let chunked = head.lines().any(|l| l.to_ascii_lowercase().starts_with("transfer-encoding:") && l.to_ascii_lowercase().contains("chunked"));
-    Ok((status, if chunked { dechunk(body) } else { body.to_string() }))
+    let (status, body) = http1::parse_response(raw, u64::MAX, Truncation::KeepWhole)?;
+    Ok((status, String::from_utf8_lossy(&body).into_owned()))
 }
 
-fn dechunk(mut rest: &str) -> String {
-    let mut out = String::new();
-    while let Some((size_line, after)) = rest.split_once("\r\n") {
-        let Ok(size) = usize::from_str_radix(size_line.split(';').next().unwrap_or("").trim(), 16) else { break };
-        let (Some(chunk), Some(next)) = (after.get(..size), after.get(size..)) else { break };
-        if size == 0 {
-            break;
-        }
-        out.push_str(chunk);
-        rest = next.trim_start_matches("\r\n");
-    }
-    out
+#[cfg(test)]
+fn dechunk(body: &str) -> String {
+    String::from_utf8_lossy(&http1::dechunk(body.as_bytes(), u64::MAX, Truncation::KeepWhole).unwrap_or_default()).into_owned()
 }
 
 #[cfg(test)]
@@ -338,5 +323,37 @@ mod tests {
         let reply = request_via(port, client_config, "POST", "localhost", "/", Some(&body), "", 1024, Duration::from_secs(20)).await;
         assert_eq!(reply, Ok((200, "ok".to_string())));
         assert_eq!(server.await.unwrap().expect("server timed out"), body.len());
+    }
+
+    #[tokio::test]
+    async fn a_server_that_drops_the_connection_without_close_notify_still_yields_its_data() {
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+        let key = rustls::pki_types::PrivateKeyDer::try_from(cert.key_pair.serialize_der()).unwrap();
+        let server_config = rustls::ServerConfig::builder().with_no_client_auth().with_single_cert(vec![cert.cert.der().clone()], key).unwrap();
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(cert.cert.der().clone()).unwrap();
+        let client_config = std::sync::Arc::new(rustls::ClientConfig::builder().with_root_certificates(roots).with_no_client_auth());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let acceptor = tokio_rustls::TlsAcceptor::from(std::sync::Arc::new(server_config));
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut tls = acceptor.accept(tcp).await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = tls.read(&mut buf).await.unwrap();
+            tls.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nstill here").await.unwrap();
+            tls.flush().await.unwrap();
+            drop(tls);
+        });
+        let reply = request_via(port, client_config, "GET", "localhost", "/", None, "", 1024, Duration::from_secs(10)).await;
+        assert_eq!(reply, Ok((200, "still here".to_string())));
+        server.await.unwrap();
+    }
+
+    #[test]
+    fn the_thin_wrappers_keep_their_old_lenient_behaviour() {
+        assert_eq!(dechunk("2\r\n\u{e9}\r\n0\r\n\r\n"), "\u{e9}");
+        assert_eq!(dechunk("3\r\nabc\r\n9\r\nshort"), "abc", "only whole chunks");
+        assert_eq!(parse_response(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n9\r\nshort").unwrap(), (200, "abc".to_string()));
     }
 }

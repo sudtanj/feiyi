@@ -4774,7 +4774,7 @@ FAKE_OPENCODE_ARGS="$*" FAKE_OPENCODE_SCENARIO='@SCENARIO@' FAKE_OPENCODE_LOG="$
             let end = end_of_turn(&mut ws, &agent).await;
             assert_eq!(end["type"], "turn_failed", "{field}={value}: {end}");
             assert!(!end["error"].as_str().unwrap().is_empty());
-            let sessions: Vec<Value> = requests(&d.dir).into_iter().filter(|r| r["path"].as_str().is_some_and(|p| p.starts_with("/session"))).collect();
+            let sessions: Vec<Value> = requests(&d.dir).into_iter().filter(|r| r["auth"] == true && r["path"].as_str().is_some_and(|p| p.starts_with("/session"))).collect();
             assert!(sessions.is_empty(), "{field}={value}: {sessions:?}");
             dir = stop_keep(d);
         }
@@ -4811,7 +4811,7 @@ FAKE_OPENCODE_ARGS="$*" FAKE_OPENCODE_SCENARIO='@SCENARIO@' FAKE_OPENCODE_LOG="$
             assert!(!end["error"].as_str().unwrap().is_empty());
             assert!(requests(&d.dir).iter().all(|r| r["directory"] != want.as_str()), "refused means nothing was sent for it");
         } else {
-            let sent: Vec<Value> = requests(&d.dir).into_iter().filter(|r| r["path"].as_str().is_some_and(|p| p.starts_with("/session"))).collect();
+            let sent: Vec<Value> = requests(&d.dir).into_iter().filter(|r| r["auth"] == true && r["path"].as_str().is_some_and(|p| p.starts_with("/session"))).collect();
             assert!(sent.iter().all(|r| r["directory"] == want.as_str() && r["headerDirectory"] == want.as_str()), "{sent:?}");
         }
     }

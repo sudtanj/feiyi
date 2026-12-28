@@ -1048,6 +1048,11 @@ impl Manager {
         (cli_row(&self.clis, "opencode").list_may_start)(self.active_cli)
     }
 
+    /// Whether `agy` may be touched: only while Antigravity is the active CLI.
+    pub fn antigravity_may_start(&self) -> bool {
+        (cli_row(&self.clis, "antigravity").list_may_start)(self.active_cli)
+    }
+
     /// Let only `cli` start a process and stop the others. The target is allowed first and each
     /// other row is blocked before it stops, so an in-flight warm-up can't restart it. Always
     /// runs, even with no active CLI recorded yet.
@@ -2140,10 +2145,43 @@ mod tests {
     }
 
     #[test]
-    fn cli_of_and_cli_label_are_three_way() {
+    fn antigravity_modes_map_to_their_equivalents() {
+        for (from, to, want) in [
+            ("full-access", "antigravity", "bypassPermissions"), ("read-only", "antigravity", "plan"), ("auto", "antigravity", "default"),
+            ("bypassPermissions", "antigravity", "bypassPermissions"), ("acceptEdits", "antigravity", "acceptEdits"),
+            ("plan", "antigravity", "plan"), ("default", "antigravity", "default"),
+            ("build", "antigravity", "default"), ("nonsense", "antigravity", "default"),
+            ("bypassPermissions", "claude", "bypassPermissions"), ("plan", "codex", "read-only"),
+        ] {
+            assert_eq!(equivalent_mode(from, to), want, "{from} on {to}");
+        }
+    }
+
+    #[test]
+    fn the_antigravity_row() {
+        let rows = cli_rows_for_tests();
+        assert_eq!((cli_of("antigravity"), cli_label("antigravity")), ("antigravity", "Antigravity"));
+        for no in ["gemini", "agy", "Antigravity", "antigravity "] {
+            assert_eq!(cli_of(no), "claude", "{no:?}");
+        }
+        let agy = cli_row(&rows, "antigravity");
+        for (active, want) in [(None, false), (Some("antigravity"), true), (Some("claude"), false), (Some("codex"), false), (Some("opencode"), false)] {
+            assert_eq!((agy.list_may_start)(active), want, "active {active:?}");
+        }
+        assert!(!(cli_row(&rows, "codex").list_may_start)(Some("antigravity")), "codex does not list while antigravity is active");
+        assert!((cli_row(&rows, "codex").list_may_start)(None) && (cli_row(&rows, "codex").list_may_start)(Some("codex")));
+    }
+
+    #[test]
+    fn a_stopped_antigravity_cli_wakes_the_queue_without_naming_an_agent() {
+        assert_eq!(other_event_agent(&ProviderEvent::CliStopped { cli: "antigravity" }), None);
+    }
+
+    #[test]
+    fn cli_of_and_cli_label_are_four_way() {
         assert_eq!((cli_of("claude"), cli_of("codex"), cli_of("opencode")), ("claude", "codex", "opencode"));
         assert_eq!(cli_of("anything-else"), "claude");
-        assert_eq!(cli_label("opencode"), "OpenCode");
+        assert_eq!((cli_of("antigravity"), cli_label("opencode")), ("antigravity", "OpenCode"));
         assert_eq!((cli_label("codex"), cli_label("claude")), ("Codex", "Claude Code"));
     }
 

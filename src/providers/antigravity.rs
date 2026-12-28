@@ -306,7 +306,7 @@ fn acp_mode(app_mode: &str) -> &'static str {
 }
 
 fn missing_binary_message(bin: &str) -> String {
-    format!("Antigravity ({bin}) was not found. Install the agy CLI from https://antigravity.google/, or set PASEO_ANTIGRAVITY_BIN to its path.")
+    format!("Antigravity ({bin}) was not found. Install the agy CLI from https://antigravity.google/cli, or set PASEO_ANTIGRAVITY_BIN to its path.")
 }
 
 fn exit_message(code: Option<i32>, signal: Option<i32>, tail: &str) -> String {

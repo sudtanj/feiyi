@@ -3,7 +3,6 @@
 
 pub mod claude;
 pub mod claude_stream;
-#[allow(dead_code)] // wired in step 4
 pub mod antigravity;
 pub mod antigravity_events;
 pub mod codex;

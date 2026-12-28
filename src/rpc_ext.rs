@@ -142,7 +142,7 @@ impl Manager {
             }
             None => {
                 if !is_supported(&provider) {
-                    return rpc_error(out, rid, kind, &format!("provider '{provider}' is not supported (claude, codex, opencode)"));
+                    return rpc_error(out, rid, kind, &format!("provider '{provider}' is not supported (claude, codex, opencode, antigravity)"));
                 }
                 let raw_cwd = s(&overrides, "cwd").or_else(|| handle.get("metadata").and_then(|m| s(m, "cwd"))).unwrap_or_default();
                 let cwd = match normalize_dir(&raw_cwd) {
@@ -274,7 +274,7 @@ impl Manager {
         let Some(a) = self.resolve(agent_key).and_then(|id| self.agents.get(&id)) else {
             return reply(out, json!({ "type": "list_commands_response", "payload": { "agentId": agent_key, "commands": [], "error": "agent not found", "requestId": rid } }));
         };
-        let commands = if a.rec.provider == "opencode" {
+        let commands = if matches!(a.rec.provider.as_str(), "opencode" | "antigravity") {
             Vec::new()
         } else if a.rec.provider == "codex" {
             vec![command("compact", "Summarize the thread to free up context", "", "command")]
@@ -371,6 +371,7 @@ impl Manager {
             "claude": { "liveProcesses": self.claude.live_count(), "queued": self.claude.waiting_count(), "maxLive": self.claude.max_live(), "maxLiveMode": self.cfg.claude_max_live.label(), "keepWarm": self.cfg.claude_keep_warm },
             "codex": { "appServerRunning": self.codex.is_running(), "maxActive": self.slots("codex"), "maxActiveMode": self.cfg.codex_max_active.label(), "keepWarm": self.cfg.codex_keep_warm },
             "opencode": { "serverRunning": self.opencode.is_running(), "maxActive": self.slots("opencode"), "maxActiveMode": self.cfg.opencode_max_active.label(), "keepWarm": self.cfg.opencode_keep_warm },
+            "antigravity": { "running": self.antigravity.is_running(), "maxActive": self.slots("antigravity"), "maxActiveMode": self.cfg.antigravity_max_active.label(), "keepWarm": self.cfg.antigravity_keep_warm },
             "capacity": self.capacity.status(),
             "agents": { "total": self.agents.len(), "running": self.agents.values().filter(|a| a.status == "running").count() },
             "autoCompactPct": self.cfg.auto_compact_pct,
@@ -386,6 +387,7 @@ impl Manager {
             { "provider": "claude", "available": binary_available(&cfg.claude_bin) },
             { "provider": "codex", "available": binary_available(&cfg.codex_bin) },
             { "provider": "opencode", "available": binary_available(&cfg.opencode_bin) },
+            { "provider": "antigravity", "available": binary_available(&cfg.antigravity_bin) },
         ]);
         reply(out, json!({ "type": "daemon.get_status.response", "payload": {
             "requestId": rid,
@@ -449,6 +451,7 @@ impl Manager {
             format!("claude: bin {} ({}), {}", cfg.claude_bin, if binary_available(&cfg.claude_bin) { "found" } else { "missing" }, rt["claude"]),
             format!("codex: bin {} ({}), {}", cfg.codex_bin, if binary_available(&cfg.codex_bin) { "found" } else { "missing" }, rt["codex"]),
             format!("opencode: bin {} ({}), {}", cfg.opencode_bin, if binary_available(&cfg.opencode_bin) { "found" } else { "missing" }, rt["opencode"]),
+            format!("antigravity: bin {} ({}), {}", cfg.antigravity_bin, if binary_available(&cfg.antigravity_bin) { "found" } else { "missing" }, rt["antigravity"]),
             format!("agents: {}", rt["agents"]),
             format!("projects: {}", self.projects.len()),
             format!("agent priority: nice {}, oom_score_adj {}, low io {}", cfg.agent_nice, cfg.agent_oom_score_adj, cfg.agent_low_io),
@@ -599,7 +602,7 @@ impl Manager {
 
 /// Usage: tokens and API-priced cost per provider (see `usage`).
 impl Manager {
-    const USAGE_SOURCES: [(&'static str, &'static str); 3] = [("claude", "Claude Code"), ("codex", "Codex"), ("opencode", "OpenCode")];
+    const USAGE_SOURCES: [(&'static str, &'static str); 4] = [("claude", "Claude Code"), ("codex", "Codex"), ("opencode", "OpenCode"), ("antigravity", "Antigravity")];
 
     /// The provider cards, then one card per model. An agent's view is its
     /// own provider's card only. `ids` picks cards (a refresh of one card).

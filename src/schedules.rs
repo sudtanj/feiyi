@@ -174,7 +174,7 @@ fn parse_target(target: Option<&Value>) -> Result<Value, String> {
             let config = target.get("config").filter(|c| c.is_object()).ok_or("new-agent targets need a config")?;
             let provider = s(config, "provider").unwrap_or_default();
             if !is_supported(&provider) {
-                return Err(format!("provider '{provider}' is not supported (claude, codex, opencode)"));
+                return Err(format!("provider '{provider}' is not supported (claude, codex, opencode, antigravity)"));
             }
             if config.get("cwd").and_then(trimmed).is_none() {
                 return Err("cwd is required".into());

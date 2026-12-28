@@ -1,5 +1,6 @@
 //! Session RPC handlers for the Paseo core protocol subset.
 
+use crate::config::Config;
 use crate::directory_sync::Kind;
 use crate::manager::{reply, wrap, Agent, Cmd, Manager, Out};
 use crate::providers::{binary_available, claude_models, is_supported, modes_for};
@@ -210,7 +211,7 @@ impl Manager {
                     // The request has no provider field: a switch to the other
                     // provider arrives as "<provider>:<modelId>".
                     let (target, model) = match requested.as_deref().and_then(|m| m.split_once(':')) {
-                        Some((p @ ("claude" | "codex" | "opencode"), m)) => (p.to_string(), (!m.is_empty()).then(|| m.to_string())),
+                        Some((p, m)) if is_supported(p) => (p.to_string(), (!m.is_empty()).then(|| m.to_string())),
                         _ => (current.clone(), requested),
                     };
                     if target != current {
@@ -266,6 +267,13 @@ impl Manager {
                         };
                         reply(&out, json!({ "type": "list_provider_models_response", "payload": { "provider": "opencode", "models": crate::snapshot::clean(ov.merge_models("opencode", models)), "error": error, "fetchedAt": now_iso(), "requestId": rid } }));
                     });
+                } else if provider == "antigravity" {
+                    // Listing never starts `agy`: the list comes from the first `session/new` of a real chat.
+                    let (models, error) = match self.antigravity.cached_models() {
+                        Some(m) => (m, Value::Null),
+                        None => (json!([]), json!("Start an Antigravity chat to load models")),
+                    };
+                    reply(&out, json!({ "type": "list_provider_models_response", "payload": { "provider": "antigravity", "models": crate::snapshot::clean(ov.merge_models("antigravity", models)), "error": error, "fetchedAt": now_iso(), "requestId": rid } }));
                 } else {
                     reply(&out, json!({ "type": "list_provider_models_response", "payload": { "provider": provider, "models": ov.merge_models("claude", claude_models()), "error": null, "fetchedAt": now_iso(), "requestId": rid } }));
                 }
@@ -279,6 +287,7 @@ impl Manager {
                     { "provider": "claude", "available": binary_available(&self.cfg.claude_bin) },
                     { "provider": "codex", "available": binary_available(&self.cfg.codex_bin) },
                     { "provider": "opencode", "available": binary_available(&self.cfg.opencode_bin) },
+                    { "provider": "antigravity", "available": binary_available(&self.cfg.antigravity_bin) },
                 ]);
                 reply(out, json!({ "type": "list_available_providers_response", "payload": { "providers": providers, "error": null, "fetchedAt": now_iso(), "requestId": rid } }));
             }
@@ -306,6 +315,9 @@ impl Manager {
                 if self.opencode_may_start() {
                     self.opencode.clear_models();
                     self.push_opencode_models();
+                }
+                if self.antigravity_may_start() {
+                    self.antigravity.clear_models();
                 }
             }
             "fetch_workspaces_request" => {
@@ -557,7 +569,7 @@ impl Manager {
     }
 
     fn provider_entries(&self, codex_models: Option<Value>, opencode_models: Option<Value>) -> Value {
-        provider_entries(&self.cfg.claude_bin, &self.cfg.codex_bin, &self.cfg.opencode_bin, codex_models, opencode_models, &self.daemon_config.overrides())
+        provider_entries(&self.cfg, codex_models, opencode_models, self.antigravity.cached_models(), &self.daemon_config.overrides())
     }
 
     /// Fetch the Codex model list in the background and push it to every session.
@@ -568,12 +580,12 @@ impl Manager {
         let codex = self.codex.clone();
         let opencode_models = self.opencode.cached_models();
         let bcast = self.bcast.clone();
-        let bins = (self.cfg.claude_bin.clone(), self.cfg.codex_bin.clone(), self.cfg.opencode_bin.clone());
+        let (cfg, antigravity_models) = (self.cfg.clone(), self.antigravity.cached_models());
         let ov = self.daemon_config.overrides();
         tokio::spawn(async move {
             match codex.list_models().await {
                 Ok(models) if models.as_array().map(|m| !m.is_empty()).unwrap_or(false) => {
-                    let entries = provider_entries(&bins.0, &bins.1, &bins.2, Some(models), opencode_models, &ov);
+                    let entries = provider_entries(&cfg, Some(models), opencode_models, antigravity_models, &ov);
                     let _ = bcast.send(wrap(json!({ "type": "providers_snapshot_update", "payload": { "entries": entries, "generatedAt": now_iso() } })));
                 }
                 Ok(_) => crate::warn!("codex returned no models; keeping the default entry"),
@@ -590,12 +602,12 @@ impl Manager {
         let opencode = self.opencode.clone();
         let codex_models = self.codex.cached_models();
         let bcast = self.bcast.clone();
-        let bins = (self.cfg.claude_bin.clone(), self.cfg.codex_bin.clone(), self.cfg.opencode_bin.clone());
+        let (cfg, antigravity_models) = (self.cfg.clone(), self.antigravity.cached_models());
         let ov = self.daemon_config.overrides();
         tokio::spawn(async move {
             match opencode.list_models().await {
                 Ok(models) if models.as_array().map(|m| !m.is_empty()).unwrap_or(false) => {
-                    let entries = provider_entries(&bins.0, &bins.1, &bins.2, codex_models, Some(models), &ov);
+                    let entries = provider_entries(&cfg, codex_models, Some(models), antigravity_models, &ov);
                     let _ = bcast.send(wrap(json!({ "type": "providers_snapshot_update", "payload": { "entries": entries, "generatedAt": now_iso() } })));
                 }
                 Ok(_) => crate::warn!("opencode returned no models; keeping the default entry"),
@@ -609,7 +621,7 @@ impl Manager {
         let provider = s(&config, "provider").unwrap_or_default();
         let fail = |error: String| reply(out, json!({ "type": "status", "payload": { "status": "agent_create_failed", "requestId": rid, "error": error } }));
         if !is_supported(&provider) {
-            return fail(format!("provider '{provider}' is not supported (claude, codex, opencode)"));
+            return fail(format!("provider '{provider}' is not supported (claude, codex, opencode, antigravity)"));
         }
         let cwd = match normalize_dir(&s(&config, "cwd").unwrap_or_default()) {
             Ok(c) => c,
@@ -756,7 +768,7 @@ impl Manager {
 /// `ProviderSnapshotEntry` list. Codex falls back to a single "Default" model
 /// (Codex's configured model) until its real list has been fetched; OpenCode has no list until its
 /// first fetch (there is no sensible default model to show).
-fn provider_entries(claude_bin: &str, codex_bin: &str, opencode_bin: &str, codex_models: Option<Value>, opencode_models: Option<Value>, ov: &crate::daemon_config::ProviderOverrides) -> Value {
+fn provider_entries(cfg: &Config, codex_models: Option<Value>, opencode_models: Option<Value>, antigravity_models: Option<Value>, ov: &crate::daemon_config::ProviderOverrides) -> Value {
     let now = now_iso();
     let entry = |provider: &str, label: &str, bin: &str, models: Value| {
         let ok = binary_available(bin);
@@ -774,9 +786,10 @@ fn provider_entries(claude_bin: &str, codex_bin: &str, opencode_bin: &str, codex
     };
     let codex_models = codex_models.unwrap_or_else(|| json!([{ "provider": "codex", "id": "default", "label": "Default", "isDefault": true }]));
     crate::snapshot::clean(json!([
-        entry("claude", "Claude Code", claude_bin, claude_models()),
-        entry("codex", "Codex", codex_bin, codex_models),
-        entry("opencode", "OpenCode", opencode_bin, opencode_models.unwrap_or_else(|| json!([]))),
+        entry("claude", "Claude Code", &cfg.claude_bin, claude_models()),
+        entry("codex", "Codex", &cfg.codex_bin, codex_models),
+        entry("opencode", "OpenCode", &cfg.opencode_bin, opencode_models.unwrap_or_else(|| json!([]))),
+        entry("antigravity", "Antigravity", &cfg.antigravity_bin, antigravity_models.unwrap_or_else(|| json!([]))),
     ]))
 }
 
@@ -810,13 +823,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn provider_entries_list_opencode_third() {
+    fn provider_entries_list_opencode_then_antigravity() {
         let ov = crate::daemon_config::ProviderOverrides::default();
+        let mut cfg = Config::load(&[]);
+        (cfg.claude_bin, cfg.codex_bin, cfg.opencode_bin, cfg.antigravity_bin) = ("/bin/sh".into(), "/bin/sh".into(), "/nonexistent/opencode".into(), "/nonexistent/agy".into());
         let cached = json!([{ "provider": "opencode", "id": "p/m", "label": "P / M", "description": "P", "isDefault": true }]);
-        let entries = provider_entries("/bin/sh", "/bin/sh", "/nonexistent/opencode", None, Some(cached), &ov);
+        let entries = provider_entries(&cfg, None, Some(cached), None, &ov);
         let list = entries.as_array().unwrap();
         let names: Vec<&str> = list.iter().map(|e| e["provider"].as_str().unwrap()).collect();
-        assert_eq!(names, ["claude", "codex", "opencode"]);
+        assert_eq!(names, ["claude", "codex", "opencode", "antigravity"]);
         let oc = &list[2];
         assert_eq!(oc["status"], "unavailable", "a missing binary");
         assert_eq!(oc["label"], "OpenCode");
@@ -824,8 +839,14 @@ mod tests {
         assert_eq!(oc["defaultModeId"], "build");
         assert_eq!(oc["modes"], crate::providers::opencode_modes());
         assert_eq!(oc["enabled"], true);
-        let ready = provider_entries("/bin/sh", "/bin/sh", "/bin/sh", None, None, &ov);
-        assert_eq!(ready[2]["status"], "ready");
+        let agy = &list[3];
+        assert_eq!((agy["status"].as_str(), agy["label"].as_str()), (Some("unavailable"), Some("Antigravity")));
+        assert_eq!((agy["defaultModeId"].as_str(), &agy["modes"]), (Some("default"), &crate::providers::antigravity_modes()));
+        assert_eq!(agy["models"], json!([]), "no list until the first chat");
+        cfg.opencode_bin = "/bin/sh".into();
+        cfg.antigravity_bin = "/bin/sh".into();
+        let ready = provider_entries(&cfg, None, None, None, &ov);
+        assert_eq!((ready[2]["status"].as_str(), ready[3]["status"].as_str()), (Some("ready"), Some("ready")));
         assert_eq!(ready[2]["models"], json!([]), "no list until the first fetch");
     }
 }

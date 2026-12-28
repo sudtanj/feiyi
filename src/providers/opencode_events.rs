@@ -500,7 +500,7 @@ fn resolved_path(text: &str, cwd: &str) -> Option<String> {
     fulls
         .iter()
         .find_map(|f| std::fs::canonicalize(f).ok())
-        .or_else(|| fulls.iter().find_map(|f| Some(std::fs::canonicalize(f.parent()?).ok()?.join(f.file_name()?))))
+        .or_else(|| fulls.iter().filter(|f| !std::fs::symlink_metadata(f).is_ok_and(|m| m.is_symlink())).find_map(|f| Some(std::fs::canonicalize(f.parent()?).ok()?.join(f.file_name()?))))
         .map(text_of)
 }
 
@@ -1287,6 +1287,21 @@ mod tests {
         }
         assert!(matches!(permission_verdict("edit", &p("new.txt"), None, true, state, cwd), Verdict::Allow), "a new file in an existing directory");
         assert!(matches!(permission_verdict("edit", &p("gone/new.txt"), None, true, state, cwd), Verdict::Reject(_)), "an edit that resolves nowhere");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_dangling_link_to_a_secret_is_not_a_new_file() {
+        let dir = std::env::temp_dir().join(format!("feiyi-oc-dangle-{}", crate::util::new_id()));
+        let project = dir.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        std::os::unix::fs::symlink(dir.join("xdg-data").join("opencode").join("auth.json"), project.join("notes.txt")).unwrap();
+        let (cwd, state) = (project.to_str().unwrap(), "/home/u/.paseo-lite");
+        let p = |s: &str| vec![s.to_string()];
+        for bypass in [false, true] {
+            assert!(matches!(permission_verdict("write", &p("notes.txt"), None, bypass, state, cwd), Verdict::Reject(_)), "dangling link, bypass={bypass}");
+            assert!(!matches!(permission_verdict("write", &p("fresh.txt"), None, bypass, state, cwd), Verdict::Reject(_)), "a plain new file, bypass={bypass}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
     #[test]

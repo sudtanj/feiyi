@@ -3097,9 +3097,7 @@ async fn stored_mcp_servers_with_invalid_names_urls_or_tokens_are_skipped_on_loa
 // ---------------------------------------------------------------------------
 // OpenCode provider. Written test-first from docs/plans/opencode-provider/plan.md
 // (section 8 fake server, section 10 test matrix, section 14 invariants). Every
-// test is #[ignore = "test-first"]: the engineer removes the marker as the step
-// that makes it pass lands. Run them with
-//   cargo test --test e2e -- --ignored opencode
+// test ran under #[ignore = "test-first"] until the adapter landed.
 // ---------------------------------------------------------------------------
 
 /// Kills leftover fake-OpenCode processes of a test directory (the fake's
@@ -4052,7 +4050,6 @@ FAKE_OPENCODE_ARGS="$*" FAKE_OPENCODE_SCENARIO='@SCENARIO@' FAKE_OPENCODE_LOG="$
     // ------------------------------------------------------------------
 
     #[tokio::test]
-    #[ignore = "test-first"]
     async fn opencode_is_listed_with_its_modes() {
         let d = start("ocmodes", None);
         let mut ws = connect(d.port).await;
@@ -4074,7 +4071,6 @@ FAKE_OPENCODE_ARGS="$*" FAKE_OPENCODE_SCENARIO='@SCENARIO@' FAKE_OPENCODE_LOG="$
     }
 
     #[tokio::test]
-    #[ignore = "test-first"]
     async fn opencode_spawns_the_configured_binary() {
         let d = start_opencode(unique_dir("ocspawn"), "text", false, &[]);
         let mut ws = connect(d.port).await;
@@ -4087,7 +4083,6 @@ FAKE_OPENCODE_ARGS="$*" FAKE_OPENCODE_SCENARIO='@SCENARIO@' FAKE_OPENCODE_LOG="$
     }
 
     #[tokio::test]
-    #[ignore = "test-first"]
     async fn opencode_missing_binary_fails_the_turn_and_claude_still_works() {
         let d = start("ocmissing", None);
         let mut ws = connect(d.port).await;
@@ -4102,7 +4097,6 @@ FAKE_OPENCODE_ARGS="$*" FAKE_OPENCODE_SCENARIO='@SCENARIO@' FAKE_OPENCODE_LOG="$
     }
 
     #[tokio::test]
-    #[ignore = "test-first"]
     async fn opencode_turn_streams_text_reasoning_tools_and_usage() {
         let d = start_opencode(unique_dir("ocstream"), "text", false, &[]);
         let mut ws = connect(d.port).await;
@@ -4149,7 +4143,6 @@ FAKE_OPENCODE_ARGS="$*" FAKE_OPENCODE_SCENARIO='@SCENARIO@' FAKE_OPENCODE_LOG="$
     }
 
     #[tokio::test]
-    #[ignore = "test-first"]
     async fn opencode_two_projects_share_one_server_with_their_own_directories() {
         let d = start_opencode(unique_dir("octwo"), "text", false, &[]);
         let mut ws = connect(d.port).await;
@@ -4171,7 +4164,6 @@ FAKE_OPENCODE_ARGS="$*" FAKE_OPENCODE_SCENARIO='@SCENARIO@' FAKE_OPENCODE_LOG="$
     }
 
     #[tokio::test]
-    #[ignore = "test-first"]
     async fn opencode_fixed_port_is_used() {
         let port = free_port();
         let d = start_opencode(unique_dir("ocport"), "text", false, &[("PASEO_OPENCODE_PORT", &port.to_string())]);
@@ -4183,7 +4175,6 @@ FAKE_OPENCODE_ARGS="$*" FAKE_OPENCODE_SCENARIO='@SCENARIO@' FAKE_OPENCODE_LOG="$
     }
 
     #[tokio::test]
-    #[ignore = "test-first"]
     async fn opencode_busy_fixed_port_fails_naming_it() {
         let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = held.local_addr().unwrap().port();
@@ -4198,7 +4189,6 @@ FAKE_OPENCODE_ARGS="$*" FAKE_OPENCODE_SCENARIO='@SCENARIO@' FAKE_OPENCODE_LOG="$
     }
 
     #[tokio::test]
-    #[ignore = "test-first"]
     async fn opencode_port_race_retries_then_gives_up() {
         let d = start_opencode(unique_dir("ocrace"), "inuse_always", false, &[]);
         let mut ws = connect(d.port).await;
@@ -4211,7 +4201,6 @@ FAKE_OPENCODE_ARGS="$*" FAKE_OPENCODE_SCENARIO='@SCENARIO@' FAKE_OPENCODE_LOG="$
     }
 
     #[tokio::test]
-    #[ignore = "test-first"]
     async fn opencode_port_race_once_recovers() {
         let d = start_opencode(unique_dir("ocrace1"), "inuse_once", false, &[]);
         let mut ws = connect(d.port).await;
@@ -4222,7 +4211,6 @@ FAKE_OPENCODE_ARGS="$*" FAKE_OPENCODE_SCENARIO='@SCENARIO@' FAKE_OPENCODE_LOG="$
     }
 
     #[tokio::test]
-    #[ignore = "test-first"]
     async fn opencode_exit_before_ready_reports_stderr_and_next_turn_restarts() {
         let d = start_opencode(unique_dir("ocexit"), "exit_once", false, &[]);
         let mut ws = connect(d.port).await;
@@ -4238,7 +4226,6 @@ FAKE_OPENCODE_ARGS="$*" FAKE_OPENCODE_SCENARIO='@SCENARIO@' FAKE_OPENCODE_LOG="$
     }
 
     #[tokio::test]
-    #[ignore = "test-first"]
     async fn opencode_child_gets_agent_priority() {
         let d = start_opencode(unique_dir("ocprio"), "text", false, &[]);
         let mut ws = connect(d.port).await;
@@ -4253,7 +4240,6 @@ FAKE_OPENCODE_ARGS="$*" FAKE_OPENCODE_SCENARIO='@SCENARIO@' FAKE_OPENCODE_LOG="$
     }
 
     #[tokio::test]
-    #[ignore = "test-first"]
     async fn opencode_idle_child_is_stopped_and_idle_zero_keeps_it() {
         let idle = [("PASEO_OPENCODE_KEEP_WARM", "false"), ("PASEO_OPENCODE_IDLE_SECS", "1")];
         let d = start_opencode(unique_dir("ocidle"), "text", false, &idle);
@@ -4295,7 +4281,6 @@ FAKE_OPENCODE_ARGS="$*" FAKE_OPENCODE_SCENARIO='@SCENARIO@' FAKE_OPENCODE_LOG="$
     }
 
     #[tokio::test]
-    #[ignore = "test-first"]
     async fn opencode_takes_its_turn_in_the_one_cli_queue() {
         let dir = unique_dir("ocqueue");
         let (claude, codex) = wrappers(&dir);
@@ -4322,7 +4307,6 @@ FAKE_OPENCODE_ARGS="$*" FAKE_OPENCODE_SCENARIO='@SCENARIO@' FAKE_OPENCODE_LOG="$
     }
 
     #[tokio::test]
-    #[ignore = "test-first"]
     async fn opencode_group_is_gone_before_the_next_cli_starts() {
         let dir = unique_dir("ocgone");
         let (claude, codex) = wrappers(&dir);
@@ -4368,38 +4352,31 @@ FAKE_OPENCODE_ARGS="$*" FAKE_OPENCODE_SCENARIO='@SCENARIO@' FAKE_OPENCODE_LOG="$
     }
 
     #[tokio::test]
-    #[ignore = "test-first"]
     async fn opencode_group_dies_on_idle_reap() {
         group_dies("idle", false).await;
     }
     #[tokio::test]
-    #[ignore = "test-first"]
     async fn opencode_group_dies_on_idle_reap_behind_a_launcher() {
         group_dies("idle", true).await;
     }
     #[tokio::test]
-    #[ignore = "test-first"]
     async fn opencode_group_dies_on_switch_to_claude() {
         group_dies("switch", false).await;
     }
     #[tokio::test]
-    #[ignore = "test-first"]
     async fn opencode_group_dies_on_switch_to_claude_behind_a_launcher() {
         group_dies("switch", true).await;
     }
     #[tokio::test]
-    #[ignore = "test-first"]
     async fn opencode_group_dies_on_daemon_shutdown() {
         group_dies("shutdown", false).await;
     }
     #[tokio::test]
-    #[ignore = "test-first"]
     async fn opencode_group_dies_on_daemon_shutdown_behind_a_launcher() {
         group_dies("shutdown", true).await;
     }
 
     #[tokio::test]
-    #[ignore = "test-first"]
     async fn opencode_stale_pid_file_is_swept_at_start() {
         struct KillGroup(i32);
         impl Drop for KillGroup {
@@ -4435,7 +4412,6 @@ FAKE_OPENCODE_ARGS="$*" FAKE_OPENCODE_SCENARIO='@SCENARIO@' FAKE_OPENCODE_LOG="$
     }
 
     #[tokio::test]
-    #[ignore = "test-first"]
     async fn opencode_output_over_64_kib_does_not_block_the_child() {
         let d = start_opencode(unique_dir("ocnoisy"), "noisy", false, &[]);
         let mut ws = connect(d.port).await;
@@ -4446,7 +4422,6 @@ FAKE_OPENCODE_ARGS="$*" FAKE_OPENCODE_SCENARIO='@SCENARIO@' FAKE_OPENCODE_LOG="$
     }
 
     #[tokio::test]
-    #[ignore = "test-first"]
     async fn opencode_model_list_never_starts_the_server_while_another_cli_is_active() {
         let dir = unique_dir("oclistclaude");
         std::fs::create_dir_all(dir.join("home")).unwrap();
@@ -4463,7 +4438,6 @@ FAKE_OPENCODE_ARGS="$*" FAKE_OPENCODE_SCENARIO='@SCENARIO@' FAKE_OPENCODE_LOG="$
     }
 
     #[tokio::test]
-    #[ignore = "test-first"]
     async fn opencode_model_list_note_text_when_no_cache_and_not_active() {
         let d = start_opencode(unique_dir("oclistnote"), "text", false, &[]);
         let mut ws = connect(d.port).await;
@@ -4475,7 +4449,6 @@ FAKE_OPENCODE_ARGS="$*" FAKE_OPENCODE_SCENARIO='@SCENARIO@' FAKE_OPENCODE_LOG="$
     }
 
     #[tokio::test]
-    #[ignore = "test-first"]
     async fn opencode_max_active_one_queues_the_second_turn() {
         let d = start_opencode(unique_dir("ocmax"), "hang", false, &[("PASEO_OPENCODE_MAX_ACTIVE", "1")]);
         let mut ws = connect(d.port).await;
@@ -4495,7 +4468,6 @@ FAKE_OPENCODE_ARGS="$*" FAKE_OPENCODE_SCENARIO='@SCENARIO@' FAKE_OPENCODE_LOG="$
     // ------------------------------------------------------------------
 
     #[tokio::test]
-    #[ignore = "test-first"]
     async fn opencode_model_cache_survives_restart_and_corrupt_file_is_rebuilt() {
         let d = start_opencode(unique_dir("occache"), "text", false, &[]);
         let mut ws = connect(d.port).await;
@@ -4534,7 +4506,6 @@ FAKE_OPENCODE_ARGS="$*" FAKE_OPENCODE_SCENARIO='@SCENARIO@' FAKE_OPENCODE_LOG="$
     }
 
     #[tokio::test]
-    #[ignore = "test-first"]
     async fn opencode_no_provider_connected_fails_with_auth_login_text() {
         let d = start_opencode(unique_dir("ocnoprov"), "no_provider", false, &[("PASEO_RETRY_MAX", "2"), ("PASEO_RETRY_BASE_SECS", "1")]);
         let mut ws = connect(d.port).await;
@@ -4552,7 +4523,6 @@ FAKE_OPENCODE_ARGS="$*" FAKE_OPENCODE_SCENARIO='@SCENARIO@' FAKE_OPENCODE_LOG="$
     }
 
     #[tokio::test]
-    #[ignore = "test-first"]
     async fn opencode_unknown_or_slashless_model_fails_before_prompt_async() {
         let d = start_opencode(unique_dir("ocbadmodel"), "text", false, &[]);
         let mut ws = connect(d.port).await;
@@ -4569,7 +4539,6 @@ FAKE_OPENCODE_ARGS="$*" FAKE_OPENCODE_SCENARIO='@SCENARIO@' FAKE_OPENCODE_LOG="$
     }
 
     #[tokio::test]
-    #[ignore = "test-first"]
     async fn opencode_model_with_a_slash_in_its_id_is_split_on_the_first_slash() {
         let d = start_opencode(unique_dir("ocsplit"), "text", false, &[]);
         let mut ws = connect(d.port).await;
@@ -4580,7 +4549,6 @@ FAKE_OPENCODE_ARGS="$*" FAKE_OPENCODE_SCENARIO='@SCENARIO@' FAKE_OPENCODE_LOG="$
     }
 
     #[tokio::test]
-    #[ignore = "test-first"]
     async fn opencode_modes_send_agent_and_bypass_allows_without_a_prompt() {
         let d = start_opencode(unique_dir("ocmodes3"), "text", false, &[]);
         let mut ws = connect(d.port).await;
@@ -4610,7 +4578,6 @@ FAKE_OPENCODE_ARGS="$*" FAKE_OPENCODE_SCENARIO='@SCENARIO@' FAKE_OPENCODE_LOG="$
     // ------------------------------------------------------------------
 
     #[tokio::test]
-    #[ignore = "test-first"]
     async fn opencode_new_agent_creates_a_session_in_its_directory() {
         let d = start_opencode(unique_dir("ocsess"), "text", false, &[]);
         let mut ws = connect(d.port).await;
@@ -4628,7 +4595,6 @@ FAKE_OPENCODE_ARGS="$*" FAKE_OPENCODE_SCENARIO='@SCENARIO@' FAKE_OPENCODE_LOG="$
     }
 
     #[tokio::test]
-    #[ignore = "test-first"]
     async fn opencode_resumes_a_stored_session_and_reports_a_missing_one() {
         let d = start_opencode(unique_dir("ocresume"), "text", false, &[]);
         let mut ws = connect(d.port).await;
@@ -4661,7 +4627,6 @@ FAKE_OPENCODE_ARGS="$*" FAKE_OPENCODE_SCENARIO='@SCENARIO@' FAKE_OPENCODE_LOG="$
     }
 
     #[tokio::test]
-    #[ignore = "test-first"]
     async fn opencode_resume_with_a_different_session_directory_fails() {
         let d = start_opencode(unique_dir("ocwrongdir"), "text", false, &[]);
         let mut ws = connect(d.port).await;
@@ -4682,7 +4647,6 @@ FAKE_OPENCODE_ARGS="$*" FAKE_OPENCODE_SCENARIO='@SCENARIO@' FAKE_OPENCODE_LOG="$
     }
 
     #[tokio::test]
-    #[ignore = "test-first"]
     async fn opencode_hostile_ids_are_rejected_before_any_request() {
         let d = start_opencode(unique_dir("ochostile"), "text", false, &[]);
         let mut ws = connect(d.port).await;
@@ -4716,7 +4680,6 @@ FAKE_OPENCODE_ARGS="$*" FAKE_OPENCODE_SCENARIO='@SCENARIO@' FAKE_OPENCODE_LOG="$
     }
 
     #[tokio::test]
-    #[ignore = "test-first"]
     async fn opencode_directory_with_unicode_spaces_hash_and_ampersand_arrives_intact() {
         let d = start_opencode(unique_dir("ocunicode"), "text", false, &[]);
         let mut ws = connect(d.port).await;
@@ -4736,7 +4699,6 @@ FAKE_OPENCODE_ARGS="$*" FAKE_OPENCODE_SCENARIO='@SCENARIO@' FAKE_OPENCODE_LOG="$
     }
 
     #[tokio::test]
-    #[ignore = "test-first"]
     async fn opencode_directory_containing_a_percent_sequence_arrives_intact_or_is_refused() {
         let d = start_opencode(unique_dir("ocpercent"), "text", false, &[]);
         let mut ws = connect(d.port).await;
@@ -4754,7 +4716,6 @@ FAKE_OPENCODE_ARGS="$*" FAKE_OPENCODE_SCENARIO='@SCENARIO@' FAKE_OPENCODE_LOG="$
     }
 
     #[tokio::test]
-    #[ignore = "test-first"]
     async fn opencode_sends_the_system_prompt_only_when_set() {
         // The Token Saver prompts are always on, so `system` is present even with an empty default;
         // the empty-string case (field omitted) is the unit test on `prompt_body`.
@@ -4773,7 +4734,6 @@ FAKE_OPENCODE_ARGS="$*" FAKE_OPENCODE_SCENARIO='@SCENARIO@' FAKE_OPENCODE_LOG="$
     }
 
     #[tokio::test]
-    #[ignore = "test-first"]
     async fn opencode_two_agents_streaming_at_once_do_not_mix() {
         let d = start_opencode(unique_dir("ocmix"), "two_sessions", false, &[]);
         let mut ws = connect(d.port).await;
@@ -4789,7 +4749,6 @@ FAKE_OPENCODE_ARGS="$*" FAKE_OPENCODE_SCENARIO='@SCENARIO@' FAKE_OPENCODE_LOG="$
     }
 
     #[tokio::test]
-    #[ignore = "test-first"]
     async fn opencode_stop_aborts_and_cancels() {
         let d = start_opencode(unique_dir("ocstop"), "hang", false, &[]);
         let mut ws = connect(d.port).await;
@@ -4807,7 +4766,6 @@ FAKE_OPENCODE_ARGS="$*" FAKE_OPENCODE_SCENARIO='@SCENARIO@' FAKE_OPENCODE_LOG="$
     }
 
     #[tokio::test]
-    #[ignore = "test-first"]
     async fn opencode_stop_while_idle_is_a_no_op() {
         let d = start_opencode(unique_dir("ocstopidle"), "text", false, &[]);
         let mut ws = connect(d.port).await;
@@ -4821,7 +4779,6 @@ FAKE_OPENCODE_ARGS="$*" FAKE_OPENCODE_SCENARIO='@SCENARIO@' FAKE_OPENCODE_LOG="$
     }
 
     #[tokio::test]
-    #[ignore = "test-first"]
     async fn opencode_session_error_fails_the_turn() {
         let d = start_opencode(unique_dir("ocerror"), "error", false, &[]);
         let mut ws = connect(d.port).await;
@@ -4837,7 +4794,6 @@ FAKE_OPENCODE_ARGS="$*" FAKE_OPENCODE_SCENARIO='@SCENARIO@' FAKE_OPENCODE_LOG="$
     }
 
     #[tokio::test]
-    #[ignore = "test-first"]
     async fn opencode_prompt_http_error_fails_the_turn_with_the_body_text() {
         let d = start_opencode(unique_dir("ochttp"), "text", false, &[]);
         let mut ws = connect(d.port).await;
@@ -4848,7 +4804,6 @@ FAKE_OPENCODE_ARGS="$*" FAKE_OPENCODE_SCENARIO='@SCENARIO@' FAKE_OPENCODE_LOG="$
     }
 
     #[tokio::test]
-    #[ignore = "test-first"]
     async fn opencode_empty_turn_goes_through_the_retry_path() {
         let d = start_opencode(unique_dir("ocempty"), "empty", false, &[("PASEO_RETRY_MAX", "1"), ("PASEO_RETRY_BASE_SECS", "1")]);
         let mut ws = connect(d.port).await;
@@ -4861,7 +4816,6 @@ FAKE_OPENCODE_ARGS="$*" FAKE_OPENCODE_SCENARIO='@SCENARIO@' FAKE_OPENCODE_LOG="$
     }
 
     #[tokio::test]
-    #[ignore = "test-first"]
     async fn opencode_server_death_mid_turn_fails_the_turn_and_next_turn_restarts() {
         let d = start_opencode(unique_dir("ocdie"), "die", false, &[]);
         let mut ws = connect(d.port).await;
@@ -4876,7 +4830,6 @@ FAKE_OPENCODE_ARGS="$*" FAKE_OPENCODE_SCENARIO='@SCENARIO@' FAKE_OPENCODE_LOG="$
     }
 
     #[tokio::test]
-    #[ignore = "test-first"]
     async fn opencode_stream_drop_reconnects_and_finishes_the_turn() {
         let d = start_opencode(unique_dir("ocdrop"), "drop", false, &[]);
         let mut ws = connect(d.port).await;
@@ -4889,7 +4842,6 @@ FAKE_OPENCODE_ARGS="$*" FAKE_OPENCODE_SCENARIO='@SCENARIO@' FAKE_OPENCODE_LOG="$
     }
 
     #[tokio::test]
-    #[ignore = "test-first"]
     async fn opencode_fallback_event_path_when_global_is_404() {
         let d = start_opencode(unique_dir("ocfallback"), "fallback", false, &[]);
         let mut ws = connect(d.port).await;
@@ -4901,7 +4853,6 @@ FAKE_OPENCODE_ARGS="$*" FAKE_OPENCODE_SCENARIO='@SCENARIO@' FAKE_OPENCODE_LOG="$
     }
 
     #[tokio::test]
-    #[ignore = "test-first"]
     async fn opencode_failed_abort_cancels_locally_and_next_turn_aborts_first() {
         let d = start_opencode(unique_dir("ocabortfail"), "abort_fails", false, &[]);
         let mut ws = connect(d.port).await;
@@ -4922,7 +4873,6 @@ FAKE_OPENCODE_ARGS="$*" FAKE_OPENCODE_SCENARIO='@SCENARIO@' FAKE_OPENCODE_LOG="$
     /// The only test over 20 s: the 30 s call timeout is not configurable, so the
     /// fake holds the acknowledgement for 35 s.
     #[tokio::test]
-    #[ignore = "test-first"]
     async fn opencode_slow_prompt_ack_is_not_sent_twice() {
         let d = start_opencode(unique_dir("ocslow"), "slow_ack", false, &[]);
         let mut ws = connect(d.port).await;
@@ -4939,7 +4889,6 @@ FAKE_OPENCODE_ARGS="$*" FAKE_OPENCODE_SCENARIO='@SCENARIO@' FAKE_OPENCODE_LOG="$
     }
 
     #[tokio::test]
-    #[ignore = "test-first"]
     async fn opencode_image_attachment_sends_text_and_a_note() {
         let d = start_opencode(unique_dir("ocimage"), "text", false, &[]);
         let mut ws = connect(d.port).await;
@@ -4957,7 +4906,6 @@ FAKE_OPENCODE_ARGS="$*" FAKE_OPENCODE_SCENARIO='@SCENARIO@' FAKE_OPENCODE_LOG="$
     }
 
     #[tokio::test]
-    #[ignore = "test-first"]
     async fn switching_provider_to_opencode_maps_mode_and_drops_session() {
         let d = start_opencode(unique_dir("ocswitch"), "text", false, &[]);
         let mut ws = connect(d.port).await;
@@ -4988,7 +4936,6 @@ FAKE_OPENCODE_ARGS="$*" FAKE_OPENCODE_SCENARIO='@SCENARIO@' FAKE_OPENCODE_LOG="$
     // ------------------------------------------------------------------
 
     #[tokio::test]
-    #[ignore = "test-first"]
     async fn opencode_permission_prompt_allow() {
         let d = start_opencode(unique_dir("ocallow"), "permission", false, &[]);
         let mut ws = connect(d.port).await;
@@ -5009,7 +4956,6 @@ FAKE_OPENCODE_ARGS="$*" FAKE_OPENCODE_SCENARIO='@SCENARIO@' FAKE_OPENCODE_LOG="$
     }
 
     #[tokio::test]
-    #[ignore = "test-first"]
     async fn opencode_permission_deny_continues_and_tool_fails() {
         let d = start_opencode(unique_dir("ocdeny"), "permission", false, &[]);
         let mut ws = connect(d.port).await;
@@ -5024,7 +4970,6 @@ FAKE_OPENCODE_ARGS="$*" FAKE_OPENCODE_SCENARIO='@SCENARIO@' FAKE_OPENCODE_LOG="$
     }
 
     #[tokio::test]
-    #[ignore = "test-first"]
     async fn opencode_cancel_and_server_death_clear_pending_permission() {
         let d = start_opencode(unique_dir("ocpending"), "permission", false, &[]);
         let mut ws = connect(d.port).await;
@@ -5057,7 +5002,6 @@ FAKE_OPENCODE_ARGS="$*" FAKE_OPENCODE_SCENARIO='@SCENARIO@' FAKE_OPENCODE_LOG="$
     }
 
     #[tokio::test]
-    #[ignore = "test-first"]
     async fn opencode_bypass_rejects_external_directory_and_secret_reads() {
         let d = start_opencode(unique_dir("ocsecret"), "permission_secret", false, &[]);
         let mut ws = connect(d.port).await;
@@ -5073,7 +5017,6 @@ FAKE_OPENCODE_ARGS="$*" FAKE_OPENCODE_SCENARIO='@SCENARIO@' FAKE_OPENCODE_LOG="$
     }
 
     #[tokio::test]
-    #[ignore = "test-first"]
     async fn opencode_bypass_applies_only_to_the_live_bypass_turn() {
         let d = start_opencode(unique_dir("oclive"), "permission", false, &[]);
         let mut ws = connect(d.port).await;
@@ -5096,7 +5039,6 @@ FAKE_OPENCODE_ARGS="$*" FAKE_OPENCODE_SCENARIO='@SCENARIO@' FAKE_OPENCODE_LOG="$
     }
 
     #[tokio::test]
-    #[ignore = "test-first"]
     async fn opencode_events_for_foreign_sessions_get_no_reply_and_no_usage() {
         let d = start_opencode(unique_dir("ocforeign"), "foreign_session", false, &[]);
         let mut ws = connect(d.port).await;
@@ -5125,7 +5067,6 @@ FAKE_OPENCODE_ARGS="$*" FAKE_OPENCODE_SCENARIO='@SCENARIO@' FAKE_OPENCODE_LOG="$
     }
 
     #[tokio::test]
-    #[ignore = "test-first"]
     async fn opencode_child_has_only_allowlisted_variables_and_the_log_has_no_secret() {
         let secrets = [
             ("PASEO_ZILONG_API_KEY", "dummy-zilong-key"),
@@ -5192,7 +5133,6 @@ FAKE_OPENCODE_ARGS="$*" FAKE_OPENCODE_SCENARIO='@SCENARIO@' FAKE_OPENCODE_LOG="$
     }
 
     #[tokio::test]
-    #[ignore = "test-first"]
     async fn opencode_config_carries_permissions_and_a_key_file_reference() {
         let env = [("PASEO_ZILONG_MCP_URL", "http://127.0.0.1:9/mcp"), ("PASEO_ZILONG_API_KEY", "dummy-zilong-key")];
         let d = start_opencode(unique_dir("occonfig"), "text", false, &env);
@@ -5242,7 +5182,6 @@ FAKE_OPENCODE_ARGS="$*" FAKE_OPENCODE_SCENARIO='@SCENARIO@' FAKE_OPENCODE_LOG="$
     }
 
     #[tokio::test]
-    #[ignore = "test-first"]
     async fn opencode_never_writes_the_users_config_dir() {
         let dir = unique_dir("ocuser");
         for sub in ["userhome/.config/opencode", "userhome/.local/share/opencode", "xdg-config/opencode", "xdg-data/opencode"] {
@@ -5286,7 +5225,6 @@ FAKE_OPENCODE_ARGS="$*" FAKE_OPENCODE_SCENARIO='@SCENARIO@' FAKE_OPENCODE_LOG="$
     }
 
     #[tokio::test]
-    #[ignore = "test-first"]
     async fn opencode_step_without_cost_shows_no_cost_reported() {
         let d = start_opencode(unique_dir("ocnocost"), "no_cost", false, &[]);
         let mut ws = connect(d.port).await;
@@ -5301,7 +5239,6 @@ FAKE_OPENCODE_ARGS="$*" FAKE_OPENCODE_SCENARIO='@SCENARIO@' FAKE_OPENCODE_LOG="$
     }
 
     #[tokio::test]
-    #[ignore = "test-first"]
     async fn opencode_daemon_restart_resumes_by_session_id() {
         let d = start_opencode(unique_dir("ocrestart"), "text", false, &[]);
         let mut ws = connect(d.port).await;

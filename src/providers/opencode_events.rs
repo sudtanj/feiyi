@@ -1,4 +1,589 @@
-// Goes into src/providers/opencode_events.rs (new file, step 4). Signatures are the ones in plan section 3.2.
+//! Pure mapping from OpenCode events to feiyi timeline items, ledger samples and permission
+//! answers. No I/O and no channels: `opencode.rs` feeds events in and acts on the `Step`s.
+//! Unknown shapes are skipped, never a panic.
+
+use super::opencode_http::valid_id;
+use super::tools::{self, s};
+use crate::usage::{Counters, Sample};
+use serde_json::{json, Value};
+use std::collections::{HashMap, VecDeque};
+use std::hash::{Hash, Hasher};
+
+const MAX_PARTS: usize = 512;
+const MAX_TOOLS: usize = 256;
+const MAX_STEPS: usize = 256;
+const MAX_ROLES: usize = 256;
+const MAX_STASH: usize = 64;
+const MAX_STASH_PARTS: usize = 32;
+/// Server and daemon share a clock; this much skew is tolerated when dating a message.
+const CLOCK_SLACK_MS: u64 = 2000;
+
+#[derive(Debug)]
+pub enum Step {
+    /// The session went busy; the adapter emits `TurnStarted` once.
+    Busy,
+    Timeline(Value),
+    /// Deduplicated by part id.
+    Spend(Sample),
+    /// Prompt the user.
+    Permission(Ask),
+    /// Answer at once, no prompt.
+    Reply { request_id: String, reply: &'static str },
+    Idle,
+    Failed(String),
+    Aborted,
+}
+
+#[derive(Debug)]
+pub struct Ask {
+    pub request_id: String,
+    pub request: Value,
+}
+
+#[derive(Debug)]
+pub enum Verdict {
+    Ask,
+    Allow,
+    Reject(String),
+}
+
+/// A map that forgets its oldest entry past `cap`, so one turn cannot grow it without bound.
+struct Bounded<V> {
+    name: &'static str,
+    cap: usize,
+    map: HashMap<String, V>,
+    order: VecDeque<String>,
+    warned: bool,
+}
+
+impl<V> Bounded<V> {
+    fn new(name: &'static str, cap: usize) -> Bounded<V> {
+        Bounded { name, cap, map: HashMap::new(), order: VecDeque::new(), warned: false }
+    }
+
+    fn get(&self, key: &str) -> Option<&V> {
+        self.map.get(key)
+    }
+
+    fn contains(&self, key: &str) -> bool {
+        self.map.contains_key(key)
+    }
+
+    fn insert(&mut self, key: String, value: V) {
+        if self.map.insert(key.clone(), value).is_some() {
+            return;
+        }
+        self.order.push_back(key);
+        if self.order.len() > self.cap {
+            if let Some(oldest) = self.order.pop_front() {
+                self.map.remove(&oldest);
+            }
+            if !std::mem::replace(&mut self.warned, true) {
+                crate::log!("opencode: more than {} {} in one turn, forgetting the oldest", self.cap, self.name);
+            }
+        }
+    }
+
+    /// The entry for `key`, inserting `value` first when there is none.
+    fn entry(&mut self, key: &str, value: V) -> &mut V {
+        if !self.map.contains_key(key) {
+            self.insert(key.to_string(), value);
+        }
+        self.map.get_mut(key).expect("inserted above")
+    }
+
+    fn each_mut(&mut self, mut f: impl FnMut(&mut V)) {
+        for key in &self.order {
+            if let Some(v) = self.map.get_mut(key) {
+                f(v);
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Kind {
+    Text,
+    Reasoning,
+}
+
+impl Kind {
+    fn item_type(self) -> &'static str {
+        match self {
+            Kind::Text => "assistant_message",
+            Kind::Reasoning => "reasoning",
+        }
+    }
+}
+
+/// The text of a part as far as it has been shown.
+struct Shown {
+    kind: Kind,
+    text: String,
+}
+
+enum Incoming<'a> {
+    Full(&'a str),
+    Delta(&'a str),
+}
+
+enum Role {
+    /// With its `providerID/modelID` when the server said.
+    Assistant(Option<String>),
+    /// The user's message, or one that predates this turn.
+    Other,
+}
+
+struct ToolSeen {
+    status: &'static str,
+    input_hash: u64,
+    /// The last item sent while the tool was running, to close it if the turn ends first.
+    open: Option<Value>,
+}
+
+/// State of one turn of one session.
+pub struct Tracker {
+    session: String,
+    started_at_ms: u64,
+    fallback_model: String,
+    bypass: bool,
+    state_dir: String,
+    busy: bool,
+    active: bool,
+    ended: bool,
+    roles: Bounded<Role>,
+    parts: Bounded<Shown>,
+    tools: Bounded<ToolSeen>,
+    steps: Bounded<()>,
+    /// Parts that arrived before their message's role: (message id, (part id, text)).
+    stash: VecDeque<(String, Vec<(String, Shown)>)>,
+}
+
+impl Tracker {
+    pub fn new(session_id: &str, started_at_ms: u64, fallback_model: &str, bypass: bool) -> Tracker {
+        Tracker {
+            session: session_id.to_string(),
+            started_at_ms,
+            fallback_model: fallback_model.to_string(),
+            bypass,
+            state_dir: crate::guard::state_dir(&std::env::var("HOME").unwrap_or_else(|_| ".".into())),
+            busy: false,
+            active: false,
+            ended: false,
+            roles: Bounded::new("messages", MAX_ROLES),
+            parts: Bounded::new("text parts", MAX_PARTS),
+            tools: Bounded::new("tool calls", MAX_TOOLS),
+            steps: Bounded::new("steps", MAX_STEPS),
+            stash: VecDeque::new(),
+        }
+    }
+
+    pub fn busy_seen(&self) -> bool {
+        self.busy
+    }
+
+    /// Steps for one event of this session; events of other sessions, and anything after the
+    /// turn's terminal step, give nothing.
+    pub fn apply(&mut self, event: &Value) -> Vec<Step> {
+        let mut out = Vec::new();
+        if self.ended || session_of(event) != Some(self.session.as_str()) {
+            return out;
+        }
+        let props = &event["properties"];
+        match event["type"].as_str() {
+            Some("session.status") => match props.pointer("/status/type").and_then(Value::as_str) {
+                Some("busy") => self.mark_busy(&mut out),
+                Some("idle") => self.finish(&mut out),
+                Some("retry") => {
+                    let why = s(&props["status"], "message").unwrap_or_else(|| "trying again".into());
+                    out.push(Step::Timeline(json!({ "type": "notification", "level": "warning", "message": format!("OpenCode is retrying: {why}") })));
+                }
+                _ => {}
+            },
+            Some("session.idle") => self.finish(&mut out),
+            Some("session.error") => {
+                let error = &props["error"];
+                let text = error.as_str().map(String::from).or_else(|| s(&error["data"], "message")).or_else(|| s(error, "message")).or_else(|| s(error, "name")).unwrap_or_else(|| "OpenCode reported an error".into());
+                self.ended = true;
+                out.push(if s(error, "name").as_deref() == Some("MessageAbortedError") { Step::Aborted } else { Step::Failed(text) });
+            }
+            Some("message.updated") => self.info(&props["info"], &mut out),
+            Some("message.part.updated") => self.part(&props["part"], None, &mut out),
+            Some("message.part.delta") => self.delta(props, &mut out),
+            Some("permission.asked") => self.permission(props, &mut out),
+            _ => {}
+        }
+        out
+    }
+
+    /// Steps for the messages of `GET /session/{id}/message`, after the stream had a gap. Text,
+    /// tools and spend that were already seen are not repeated.
+    pub fn apply_messages(&mut self, messages: &Value) -> Vec<Step> {
+        let mut out = Vec::new();
+        let Some(list) = messages.as_array().filter(|_| !self.ended) else { return out };
+        for message in list {
+            let info = &message["info"];
+            if info.get("sessionID").and_then(Value::as_str).is_some_and(|sid| sid != self.session) {
+                continue;
+            }
+            self.info(info, &mut out);
+            let id = s(info, "id");
+            for part in message["parts"].as_array().into_iter().flatten() {
+                self.part(part, id.as_deref(), &mut out);
+            }
+        }
+        out
+    }
+
+    /// Tool rows still running, as canceled items; each is returned once.
+    pub fn close_open_tools(&mut self) -> Vec<Value> {
+        let mut closed = Vec::new();
+        self.tools.each_mut(|t| {
+            if let Some(mut item) = t.open.take() {
+                item["status"] = json!("canceled");
+                closed.push(item);
+            }
+        });
+        closed
+    }
+
+    fn mark_busy(&mut self, out: &mut Vec<Step>) {
+        if !std::mem::replace(&mut self.busy, true) {
+            out.push(Step::Busy);
+        }
+    }
+
+    /// An idle with no busy and no assistant output is a late event of the previous turn.
+    fn finish(&mut self, out: &mut Vec<Step>) {
+        if !self.busy && !self.active {
+            return;
+        }
+        out.extend(self.close_open_tools().into_iter().map(Step::Timeline));
+        self.ended = true;
+        out.push(Step::Idle);
+    }
+
+    fn info(&mut self, info: &Value, out: &mut Vec<Step>) {
+        let (Some(id), Some(role)) = (s(info, "id"), s(info, "role")) else { return };
+        let before_turn = info.pointer("/time/created").and_then(Value::as_u64).is_some_and(|t| t.saturating_add(CLOCK_SLACK_MS) < self.started_at_ms);
+        if role != "assistant" || before_turn {
+            self.roles.insert(id.clone(), Role::Other);
+            self.stash.retain(|(m, _)| *m != id);
+            return;
+        }
+        let model = match (s(info, "providerID"), s(info, "modelID")) {
+            (Some(p), Some(m)) => Some(format!("{p}/{m}")),
+            _ => None,
+        };
+        self.roles.insert(id.clone(), Role::Assistant(model));
+        if let Some(i) = self.stash.iter().position(|(m, _)| *m == id) {
+            if let Some((_, parts)) = self.stash.remove(i) {
+                for (part_id, shown) in parts {
+                    self.active = true;
+                    self.show(&part_id, shown.kind, Incoming::Full(&shown.text), out);
+                }
+            }
+        }
+    }
+
+    fn is_assistant(&self, message: &str) -> Option<bool> {
+        self.roles.get(message).map(|r| matches!(r, Role::Assistant(_)))
+    }
+
+    fn part(&mut self, part: &Value, message_hint: Option<&str>, out: &mut Vec<Step>) {
+        let Some(part_id) = s(part, "id") else { return };
+        let message = s(part, "messageID").or_else(|| message_hint.map(String::from));
+        let kind = match part["type"].as_str() {
+            Some("text") if part["synthetic"] != true && part["ignored"] != true => Kind::Text,
+            Some("reasoning") => Kind::Reasoning,
+            Some("tool") => return self.tool(part, &part_id, out),
+            Some("step-finish") => return self.step_finish(part, &part_id, message.as_deref(), out),
+            _ => return,
+        };
+        let (Some(message), Some(text)) = (message, part["text"].as_str()) else { return };
+        match self.is_assistant(&message) {
+            Some(true) => {
+                self.active = true;
+                self.show(&part_id, kind, Incoming::Full(text), out);
+            }
+            Some(false) => {}
+            None => self.stash_part(&message, &part_id, kind, Incoming::Full(text)),
+        }
+    }
+
+    fn delta(&mut self, props: &Value, out: &mut Vec<Step>) {
+        let (Some(message), Some(part_id), Some(delta)) = (props["messageID"].as_str(), props["partID"].as_str(), props["delta"].as_str()) else { return };
+        if props["field"] != "text" {
+            return;
+        }
+        match self.is_assistant(message) {
+            Some(true) => {
+                self.active = true;
+                self.show(part_id, Kind::Text, Incoming::Delta(delta), out);
+            }
+            Some(false) => {}
+            None => self.stash_part(message, part_id, Kind::Text, Incoming::Delta(delta)),
+        }
+    }
+
+    /// Emit what is new in a part's text. The new text is cut with `strip_prefix`, never by byte
+    /// index. A shorter text is a transient and changes nothing; a text that is not an extension
+    /// of what was shown restarts the part and emits nothing.
+    fn show(&mut self, part_id: &str, kind: Kind, incoming: Incoming, out: &mut Vec<Step>) {
+        let shown = self.parts.entry(part_id, Shown { kind, text: String::new() });
+        let new = match incoming {
+            Incoming::Delta(d) => {
+                shown.text.push_str(d);
+                d.to_string()
+            }
+            Incoming::Full(full) => match full.strip_prefix(shown.text.as_str()) {
+                Some(rest) => {
+                    let rest = rest.to_string();
+                    shown.text.push_str(&rest);
+                    rest
+                }
+                None if shown.text.starts_with(full) => String::new(),
+                None => {
+                    shown.text = full.to_string();
+                    String::new()
+                }
+            },
+        };
+        if !new.is_empty() {
+            out.push(Step::Timeline(json!({ "type": shown.kind.item_type(), "text": new })));
+        }
+    }
+
+    fn stash_part(&mut self, message: &str, part_id: &str, kind: Kind, incoming: Incoming) {
+        if !self.stash.iter().any(|(m, _)| m == message) {
+            self.stash.push_back((message.to_string(), Vec::new()));
+            if self.stash.len() > MAX_STASH {
+                self.stash.pop_front();
+            }
+        }
+        let Some((_, parts)) = self.stash.iter_mut().find(|(m, _)| m == message) else { return };
+        match parts.iter_mut().find(|(p, _)| p == part_id) {
+            Some((_, shown)) => match incoming {
+                Incoming::Full(t) => shown.text = t.to_string(),
+                Incoming::Delta(d) => shown.text.push_str(d),
+            },
+            None => {
+                if parts.len() >= MAX_STASH_PARTS {
+                    parts.remove(0);
+                }
+                let text = match incoming {
+                    Incoming::Full(t) | Incoming::Delta(t) => t.to_string(),
+                };
+                parts.push((part_id.to_string(), Shown { kind, text }));
+            }
+        }
+    }
+
+    fn tool(&mut self, part: &Value, part_id: &str, out: &mut Vec<Step>) {
+        self.active = true;
+        let state = &part["state"];
+        let status = match state["status"].as_str() {
+            Some("completed") => "completed",
+            Some("error") => "failed",
+            _ => "running",
+        };
+        let call_id = s(part, "callID").unwrap_or_else(|| part_id.to_string());
+        let name = s(part, "tool").unwrap_or_else(|| "tool".into());
+        let input = &state["input"];
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        input.to_string().hash(&mut hasher);
+        let input_hash = hasher.finish();
+        if self.tools.get(&call_id).is_some_and(|t| t.status == status && t.input_hash == input_hash) {
+            return;
+        }
+        let item = tools::tool_call(&call_id, &name, tool_detail(&name, input, state["output"].as_str()), status, s(state, "error"));
+        let open = (status == "running").then(|| item.clone());
+        self.tools.insert(call_id, ToolSeen { status, input_hash, open });
+        out.push(Step::Timeline(item));
+    }
+
+    fn step_finish(&mut self, part: &Value, part_id: &str, message: Option<&str>, out: &mut Vec<Step>) {
+        self.active = true;
+        if self.steps.contains(part_id) {
+            return;
+        }
+        self.steps.insert(part_id.to_string(), ());
+        let tokens = &part["tokens"];
+        let count = |path: &str| tokens.pointer(path).and_then(Value::as_u64).unwrap_or(0);
+        let cost = part["cost"].as_f64().filter(|c| c.is_finite() && *c >= 0.0);
+        let mut counters = Counters {
+            input: count("/input"),
+            cached: count("/cache/read"),
+            cache_write: count("/cache/write"),
+            output: count("/output").saturating_add(count("/reasoning")),
+            cost: cost.unwrap_or(0.0),
+            unpriced: 0,
+        };
+        if cost.is_none() {
+            counters.unpriced = counters.tokens();
+        }
+        let model = match message.and_then(|m| self.roles.get(m)) {
+            Some(Role::Assistant(Some(model))) => model.clone(),
+            _ => self.fallback_model.clone(),
+        };
+        out.push(Step::Spend(Sample::Step { model, counters }));
+    }
+
+    fn permission(&mut self, props: &Value, out: &mut Vec<Step>) {
+        let (Some(id), Some(permission)) = (props["id"].as_str().filter(|id| valid_id(id)), props["permission"].as_str()) else { return };
+        let patterns: Vec<String> = props["patterns"].as_array().into_iter().flatten().filter_map(Value::as_str).map(String::from).collect();
+        let command = s(&props["metadata"], "command");
+        let request_id = id.to_string();
+        out.push(match permission_verdict(permission, &patterns, command.as_deref(), self.bypass, &self.state_dir) {
+            Verdict::Reject(why) => {
+                crate::log!("opencode: rejected a {permission} request: {why}");
+                Step::Reply { request_id, reply: "reject" }
+            }
+            Verdict::Allow => Step::Reply { request_id, reply: "once" },
+            Verdict::Ask => {
+                let request = permission_request(permission, &patterns, command.as_deref(), &props["metadata"]);
+                Step::Permission(Ask { request_id, request })
+            }
+        });
+    }
+}
+
+fn permission_request(permission: &str, patterns: &[String], command: Option<&str>, metadata: &Value) -> Value {
+    let joined = patterns.join("\n");
+    let (title, detail) = if permission == "bash" {
+        ("Run command".to_string(), json!({ "type": "shell", "command": command.unwrap_or(&joined), "cwd": Value::Null }))
+    } else {
+        (format!("Allow {permission}"), json!({ "type": "plain_text", "label": permission, "text": joined }))
+    };
+    json!({
+        "id": format!("perm-{}", crate::util::new_id()),
+        "provider": "opencode",
+        "name": permission,
+        "kind": "tool",
+        "title": title,
+        "description": joined,
+        "input": { "permission": permission, "patterns": patterns, "metadata": metadata },
+        "detail": detail,
+    })
+}
+
+/// What to do with a permission request. `external_directory` and `doom_loop` are always
+/// rejected, and so is anything the secret guard names, bypass or not.
+pub fn permission_verdict(permission: &str, patterns: &[String], command: Option<&str>, bypass: bool, state_dir: &str) -> Verdict {
+    if matches!(permission, "external_directory" | "doom_loop") {
+        return Verdict::Reject(format!("{permission} is never allowed"));
+    }
+    let home = std::env::var("HOME").unwrap_or_default();
+    for text in patterns.iter().map(String::as_str).chain(command) {
+        let text = if home.is_empty() { text.to_string() } else { text.replace("${HOME}", &home).replace("$HOME", &home).replace("~/", &format!("{home}/")) };
+        if crate::guard::names_secret_path(&text, state_dir) {
+            return Verdict::Reject("that path holds daemon or user secrets".into());
+        }
+        if permission == "bash" && crate::guard::reads_secret_env(&text) {
+            return Verdict::Reject("reading secrets from the environment is not allowed".into());
+        }
+    }
+    if bypass {
+        Verdict::Allow
+    } else {
+        Verdict::Ask
+    }
+}
+
+/// The event and the `directory` of a `/global/event` envelope (`{directory, payload}`), if any.
+pub fn unwrap_event(v: &Value) -> (&Value, Option<&str>) {
+    match v.get("payload").filter(|p| p.is_object() && v.get("type").is_none()) {
+        Some(payload) => (payload, v.get("directory").and_then(Value::as_str)),
+        None => (v, None),
+    }
+}
+
+pub fn session_of(event: &Value) -> Option<&str> {
+    let props = event.get("properties")?;
+    props.get("sessionID").or_else(|| props.pointer("/info/sessionID")).or_else(|| props.pointer("/part/sessionID"))?.as_str()
+}
+
+pub fn is_connected(event: &Value) -> bool {
+    event["type"] == "server.connected"
+}
+
+/// `providerID/modelID`, split on the first slash (model ids may hold more).
+pub fn split_model(id: &str) -> Result<(String, String), String> {
+    match id.split_once('/') {
+        Some((provider, model)) if !provider.is_empty() && !model.is_empty() => Ok((provider.to_string(), model.to_string())),
+        _ => Err(format!("OpenCode model {id:?} is not a provider/model id; pick another model from the list")),
+    }
+}
+
+/// The picker's models from `GET /provider` and `GET /config`: providers that are connected or
+/// whose source is `api`. `models` may be an object keyed by id or an array.
+pub fn build_models(providers: &Value, config: &Value) -> Value {
+    let connected: Vec<&str> = providers["connected"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+    let mut models: Vec<(String, String, String)> = Vec::new();
+    for provider in providers["all"].as_array().into_iter().flatten() {
+        let Some(pid) = provider["id"].as_str() else { continue };
+        if !connected.contains(&pid) && provider["source"] != "api" {
+            continue;
+        }
+        let pname = provider["name"].as_str().unwrap_or(pid);
+        let entries: Vec<(&str, &Value)> = match &provider["models"] {
+            Value::Object(map) => map.iter().map(|(k, v)| (v["id"].as_str().unwrap_or(k), v)).collect(),
+            Value::Array(list) => list.iter().filter_map(|v| Some((v["id"].as_str()?, v))).collect(),
+            _ => Vec::new(),
+        };
+        for (mid, model) in entries {
+            let label = format!("{pname} / {}", model["name"].as_str().unwrap_or(mid));
+            models.push((label, format!("{pid}/{mid}"), pname.to_string()));
+        }
+    }
+    models.sort();
+    let wanted = config["model"].as_str();
+    let default = models.iter().position(|m| Some(m.1.as_str()) == wanted).unwrap_or(0);
+    Value::Array(
+        models
+            .into_iter()
+            .enumerate()
+            .map(|(i, (label, id, description))| json!({ "provider": "opencode", "id": id, "label": label, "description": description, "isDefault": i == default }))
+            .collect(),
+    )
+}
+
+/// The cached model list, or None when the file is empty, torn or not a list of models.
+pub fn parse_cache(bytes: &[u8]) -> Option<Value> {
+    let list: Value = serde_json::from_slice(bytes).ok()?;
+    let ok = list.as_array().is_some_and(|a| !a.is_empty() && a.iter().all(|m| m["id"].as_str().is_some_and(|id| !id.is_empty())));
+    ok.then_some(list)
+}
+
+/// Whether `GET /session/{id}/message` already holds the user message `text` sent at `sent_at_ms`.
+pub fn delivered(messages: &Value, text: &str, sent_at_ms: u64) -> bool {
+    messages.as_array().into_iter().flatten().any(|m| {
+        m["info"]["role"] == "user"
+            && m.pointer("/info/time/created").and_then(Value::as_u64).is_some_and(|t| t.saturating_add(CLOCK_SLACK_MS) >= sent_at_ms)
+            && m["parts"].as_array().into_iter().flatten().any(|p| p["type"] == "text" && p["text"] == text)
+    })
+}
+
+/// The detail of a tool row: OpenCode's tool names mapped onto the shapes the app knows.
+pub fn tool_detail(tool: &str, input: &Value, output: Option<&str>) -> Value {
+    let out = output.map(tools::clip);
+    match tool {
+        "bash" => json!({ "type": "shell", "command": s(input, "command").unwrap_or_default(), "output": out }),
+        "read" => json!({ "type": "read", "filePath": s(input, "filePath").unwrap_or_default() }),
+        "edit" => json!({
+            "type": "edit",
+            "filePath": s(input, "filePath").unwrap_or_default(),
+            "oldString": s(input, "oldString").map(|x| tools::clip(&x)),
+            "newString": s(input, "newString").map(|x| tools::clip(&x)),
+        }),
+        "write" => json!({ "type": "write", "filePath": s(input, "filePath").unwrap_or_default(), "content": s(input, "content").map(|x| tools::clip(&x)) }),
+        "grep" | "glob" => json!({ "type": "search", "query": s(input, "pattern").unwrap_or_default(), "toolName": tool, "content": out }),
+        "webfetch" => json!({ "type": "fetch", "url": s(input, "url").unwrap_or_default(), "prompt": s(input, "prompt"), "result": out }),
+        "task" => json!({ "type": "sub_agent", "subAgentType": s(input, "subagent_type"), "description": s(input, "description"), "log": out.unwrap_or_default(), "actions": [] }),
+        _ => json!({ "type": "unknown", "input": input, "output": out.map(Value::String).unwrap_or(Value::Null) }),
+    }
+}
+
 // Event shapes follow plan section 5 and are unverified against a real OpenCode (plan section 12, items 3 and 14).
 #[cfg(test)]
 mod tests {

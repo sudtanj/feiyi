@@ -219,22 +219,22 @@ pub fn pick_option(options: &Value, allow: bool) -> Option<String> {
 /// (`is_external_path`) is therefore never allowed outside bypass.
 pub fn permission_verdict(req: &Value, bypass: bool, cwd: &str, home: &str, state_dir: &str) -> Verdict {
     let call = &req["toolCall"];
-    let real_state = std::fs::canonicalize(state_dir).map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|_| state_dir.to_string());
-    for text in guarded_texts(&call["rawInput"], &call["locations"]) {
-        if forms(&text, cwd, home).iter().any(|f| names_token_dir(f) || crate::guard::names_secret_path(f, state_dir) || crate::guard::names_secret_path(f, &real_state)) {
-            return Verdict::Reject;
-        }
-    }
-    if let Some(command) = call["rawInput"]["command"].as_str() {
-        if crate::guard::reads_secret_env(&expand_home(command, home)) {
-            return Verdict::Reject;
-        }
+    if secret_in(&guarded_texts(&call["rawInput"], &call["locations"]), call["rawInput"]["command"].as_str(), cwd, home, state_dir).is_some() {
+        return Verdict::Reject;
     }
     if bypass {
         Verdict::Allow
     } else {
         Verdict::Ask
     }
+}
+
+/// The first of `texts` that names a secret path in any spelling, else `command` when it reads a
+/// secret variable. Shared by the permission verdict and the check of tool calls `agy` runs unasked.
+pub fn secret_in(texts: &[String], command: Option<&str>, cwd: &str, home: &str, state_dir: &str) -> Option<String> {
+    let real_state = std::fs::canonicalize(state_dir).map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|_| state_dir.to_string());
+    let path_hit = texts.iter().find(|text| forms(text, cwd, home).iter().any(|f| names_token_dir(f) || crate::guard::names_secret_path(f, state_dir) || crate::guard::names_secret_path(f, &real_state)));
+    path_hit.cloned().or_else(|| command.filter(|c| crate::guard::reads_secret_env(&expand_home(c, home))).map(str::to_string))
 }
 
 /// The request shown to the app for an `Ask` (the shape `opencode_events::permission_request` builds).
@@ -405,12 +405,17 @@ pub fn parse_update(params: &Value) -> Option<(String, Update)> {
         Some("tool_call_update") => match update["toolCallId"].as_str() {
             Some(id) => {
                 let kind = update["kind"].as_str().unwrap_or("other");
-                let name = update["title"].as_str().filter(|t| !t.is_empty()).unwrap_or(kind);
+                let title = update["title"].as_str().filter(|t| !t.is_empty());
                 let status = tool_status(&update);
                 let output = tool_output(&update);
                 let mut detail = tool_detail(kind, &update["rawInput"]);
                 detail["output"] = output.clone().map_or(Value::Null, Value::String);
-                Update::Item(tools::tool_call(id, name, detail, status, output.filter(|_| status == "failed")))
+                let mut item = tools::tool_call(id, title.unwrap_or(kind), detail, status, output.filter(|_| status == "failed"));
+                // No title: the adapter keeps the name of the start row.
+                if title.is_none() {
+                    item["name"] = Value::Null;
+                }
+                Update::Item(item)
             }
             None => Update::Ignored,
         },
@@ -446,21 +451,23 @@ fn tool_output(update: &Value) -> Option<String> {
 /// The cumulative counters of a prompt response (`usage`, else `_meta.usage`). None when no
 /// known counter is there or one has the wrong type (negative, fractional, text).
 pub fn usage_of(result: &Value) -> Option<Reading> {
-    let read = |usage: &Value| {
-        let map = usage.as_object()?;
-        let keys = ["input_tokens", "output_tokens", "thinking_tokens", "cache_read_tokens"];
-        if !keys.iter().any(|k| map.contains_key(*k)) {
-            return None;
+    read_counters(&result["usage"]).or_else(|| read_counters(&result["_meta"]["usage"]))
+}
+
+const COUNTER_KEYS: [&str; 4] = ["input_tokens", "output_tokens", "thinking_tokens", "cache_read_tokens"];
+
+fn read_counters(usage: &Value) -> Option<Reading> {
+    let map = usage.as_object()?;
+    if !COUNTER_KEYS.iter().any(|k| map.contains_key(*k)) {
+        return None;
+    }
+    let mut n = [0u64; 4];
+    for (slot, key) in n.iter_mut().zip(COUNTER_KEYS) {
+        if let Some(v) = map.get(key) {
+            *slot = v.as_u64()?;
         }
-        let mut n = [0u64; 4];
-        for (slot, key) in n.iter_mut().zip(keys) {
-            if let Some(v) = map.get(key) {
-                *slot = v.as_u64()?;
-            }
-        }
-        Some(Reading { input: n[0], output: n[1], thinking: n[2], cache_read: n[3] })
-    };
-    read(&result["usage"]).or_else(|| read(&result["_meta"]["usage"]))
+    }
+    Some(Reading { input: n[0], output: n[1], thinking: n[2], cache_read: n[3] })
 }
 
 /// Booking state for cumulative counters, one baseline per session (plan D6).
@@ -499,6 +506,22 @@ impl UsageBook {
     /// Every next reading is a baseline (after a process start).
     pub fn rebaseline_all(&mut self) {
         self.last.clear();
+    }
+
+    /// The last reading per key, as written to `antigravity-usage.json`.
+    pub fn to_json(&self) -> Value {
+        let entries = self.last.iter().filter_map(|(key, reading)| {
+            let r = (*reading)?;
+            Some((key.clone(), json!({ "input_tokens": r.input, "output_tokens": r.output, "thinking_tokens": r.thinking, "cache_read_tokens": r.cache_read })))
+        });
+        Value::Object(entries.collect())
+    }
+
+    /// The book saved by `to_json`; a file that is torn or not an object gives an empty book.
+    pub fn from_json(bytes: &[u8]) -> UsageBook {
+        let Ok(Value::Object(map)) = serde_json::from_slice(bytes) else { return UsageBook::default() };
+        let last = map.iter().filter_map(|(key, v)| Some((key.clone(), Some(read_counters(v)?)))).take(MAX_BOOKED).collect();
+        UsageBook { last }
     }
 }
 
@@ -1204,5 +1227,41 @@ mod tests {
         assert_eq!(tool_detail("fetch", &json!({ "url": "http://x" }))["url"], "http://x");
         assert_eq!(tool_detail("search", &json!({ "pattern": "p" }))["query"], "p");
         assert_eq!(tool_detail("read", &json!({ "path": 5 }))["filePath"], "", "a wrong type reads as missing");
+    }
+
+    #[test]
+    fn a_tool_update_without_a_title_has_no_name_so_the_start_row_keeps_its_own() {
+        let titled = item(json!({ "sessionUpdate": "tool_call_update", "toolCallId": "c", "title": "ls", "status": "completed" }));
+        assert_eq!(titled["name"], "ls");
+        let bare = item(json!({ "sessionUpdate": "tool_call_update", "toolCallId": "c", "status": "completed" }));
+        assert!(bare["name"].is_null(), "{bare}");
+    }
+
+    #[test]
+    fn usage_counters_survive_a_save_and_a_load() {
+        let mut book = UsageBook::default();
+        book.book("a\ns1", Reading { input: 10, output: 5, thinking: 2, cache_read: 1 });
+        book.rebaseline("b\ns2");
+        let saved = book.to_json();
+        assert_eq!(saved.as_object().unwrap().len(), 1, "a key waiting for its baseline is not saved");
+        assert_eq!(saved["a\ns1"]["input_tokens"], 10);
+        let mut back = UsageBook::from_json(saved.to_string().as_bytes());
+        let booked = back.book("a\ns1", Reading { input: 15, output: 5, thinking: 2, cache_read: 1 }).unwrap();
+        assert_eq!(booked.input, 5, "the loaded reading is the baseline");
+    }
+
+    #[test]
+    fn a_corrupt_usage_file_gives_an_empty_book() {
+        for bad in [&b""[..], b"{", b"[]", b"null", b"\xff\xfe", br#"{"k":5}"#, br#"{"k":{"input_tokens":-1}}"#] {
+            assert!(UsageBook::from_json(bad).to_json().as_object().unwrap().is_empty(), "{:?}", String::from_utf8_lossy(bad));
+        }
+    }
+
+    #[test]
+    fn secret_in_names_the_text_that_holds_the_secret() {
+        let texts = vec!["src/a.rs".to_string(), "~/.gemini/antigravity-cli/token".to_string()];
+        assert_eq!(secret_in(&texts, None, CWD, HOME, STATE).as_deref(), Some("~/.gemini/antigravity-cli/token"));
+        assert_eq!(secret_in(&texts[..1], Some("echo $PASEO_ZILONG_API_KEY"), CWD, HOME, STATE).as_deref(), Some("echo $PASEO_ZILONG_API_KEY"));
+        assert_eq!(secret_in(&texts[..1], Some("ls"), CWD, HOME, STATE), None);
     }
 }

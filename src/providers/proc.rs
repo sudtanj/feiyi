@@ -86,7 +86,7 @@ pub fn start_time(pid: i32) -> Option<u64> {
 
 /// Kill a CLI group a crashed daemon left behind. Nothing ever attaches to it.
 /// The pid file holds `<pid> <start time>`; a reused pid has another start time and is left alone.
-pub fn sweep_stale(pid_path: &Path, matches: fn(&[u8]) -> bool, label: &str) {
+pub fn sweep_stale(pid_path: &Path, matches: impl Fn(&[u8]) -> bool, label: &str) {
     let text = std::fs::read_to_string(pid_path).unwrap_or_default();
     let mut fields = text.split_whitespace();
     let Some(pid) = fields.next().and_then(|t| t.parse::<i32>().ok()) else { return };

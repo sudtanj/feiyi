@@ -4388,6 +4388,22 @@ FAKE_OPENCODE_ARGS="$*" FAKE_OPENCODE_SCENARIO='@SCENARIO@' FAKE_OPENCODE_LOG="$
         slow_term_hands_over("codex", "full-access", "codex: claude=gone opencode=gone").await;
     }
 
+    /// B-1: the switch and the slow stop happen in one queue pass; the new CLI still waits for the group.
+    #[tokio::test]
+    async fn opencode_switch_waits_for_a_slow_stop() {
+        let dir = unique_dir("ocslowterm");
+        let (claude, codex) = wrappers(&dir);
+        let bins = [("PASEO_CLAUDE_BIN", claude.to_str().unwrap()), ("PASEO_CODEX_BIN", codex.to_str().unwrap())];
+        let d = start_opencode(dir, "slow_term", false, &bins);
+        let mut ws = connect(d.port).await;
+        hello(&mut ws, None).await;
+        let cwd = d.dir.join("work");
+        chat(&mut ws, &cwd, "build", "hi").await;
+        create_agent_with(&mut ws, json!({ "provider": "claude", "cwd": cwd.to_string_lossy(), "modeId": "bypassPermissions" }), "now claude").await;
+        let saw = read(&d.dir, "saw");
+        assert!(saw.contains("claude: opencode=gone"), "Claude started while the slow OpenCode group was still dying: {saw}");
+    }
+
     async fn group_dies(how: &str, launcher: bool) {
         let idle = [("PASEO_OPENCODE_KEEP_WARM", "false"), ("PASEO_OPENCODE_IDLE_SECS", "1")];
         let extra: &[(&str, &str)] = if how == "idle" { &idle } else { &[] };

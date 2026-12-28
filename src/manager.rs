@@ -2293,6 +2293,55 @@ mod tests {
         opencode.shutdown();
         assert!(must_wait_for_stopping("codex", &rows), "now opencode is stopping");
     }
+
+    #[test]
+    fn after_a_switch_that_starts_a_kill_the_same_pass_starts_nothing() {
+        // The pump checks, runs switch_cli (which shuts the old CLI down), then checks again (B-1).
+        let opencode = Stub::new();
+        let rows = vec![Cli::stub("claude", Stub::new()), Cli::stub("codex", Stub::new()), Cli::stub("opencode", opencode.clone())];
+        opencode.running.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(!must_wait_for_stopping("claude", &rows), "first check: nothing is stopping yet");
+        cli_row(&rows, "opencode").handle.as_ref().unwrap().shutdown();
+        assert!(must_wait_for_stopping("claude", &rows), "second check, same pass: the kill just started, the head stays queued");
+        opencode.stopping.store(false, std::sync::atomic::Ordering::SeqCst);
+        assert!(!must_wait_for_stopping("claude", &rows), "CliStopped cleared it: the next pump starts the turn");
+    }
+
+    #[test]
+    fn at_most_one_cli_runs_and_a_stopping_one_blocks_the_rest_for_any_sequence() {
+        let mut s = 0x4242u64;
+        let mut next = move || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            s
+        };
+        for _ in 0..300 {
+            let stubs: Vec<Arc<Stub>> = (0..3).map(|_| Stub::new()).collect();
+            let names = ["claude", "codex", "opencode"];
+            let rows: Vec<Cli> = names.iter().zip(&stubs).map(|(n, h)| Cli::stub(*n, h.clone())).collect();
+            let mut active: Option<usize> = None;
+            for _ in 0..30 {
+                let want = (next() % 3) as usize;
+                let waits = must_wait_for_stopping(names[want], &rows);
+                assert_eq!(waits, stubs.iter().enumerate().any(|(i, s)| i != want && s.is_stopping()));
+                if waits {
+                    if let Some(i) = (0..3).find(|i| stubs[*i].is_stopping()) {
+                        stubs[i].stopping.store(false, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    continue;
+                }
+                if let Some(a) = active.filter(|a| *a != want) {
+                    stubs[a].shutdown();
+                    active = None;
+                    continue;
+                }
+                stubs[want].running.store(true, std::sync::atomic::Ordering::SeqCst);
+                active = Some(want);
+                assert!(stubs.iter().filter(|s| s.is_running()).count() <= 1, "invariant 1");
+            }
+        }
+    }
 }
 
 /// The next run of queued messages to send as one turn. Slash commands

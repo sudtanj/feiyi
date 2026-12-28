@@ -131,11 +131,11 @@ impl Cli {
 
 }
 
-fn row<'a>(rows: &'a [Cli], name: &str) -> &'a Cli {
+fn cli_row<'a>(rows: &'a [Cli], name: &str) -> &'a Cli {
     rows.iter().find(|c| c.name == name).unwrap_or(&rows[0])
 }
 
-fn row_mut<'a>(rows: &'a mut [Cli], name: &str) -> &'a mut Cli {
+fn cli_row_mut<'a>(rows: &'a mut [Cli], name: &str) -> &'a mut Cli {
     let at = rows.iter().position(|c| c.name == name).unwrap_or(0);
     &mut rows[at]
 }
@@ -578,7 +578,7 @@ impl Manager {
         let others_running = |rows: &[Cli]| rows.iter().any(|c| c.name != active && c.handle.as_ref().is_some_and(|h| h.is_running()));
         match active {
             "claude" => {
-                if self.cfg.claude_keep_warm && self.capacity.warm_room() && self.released_at.map(|t| t.elapsed() >= RELEASE_QUIET).unwrap_or(true) && self.claude.live_count() == 0 && !others_running(&self.clis) && self.running.is_empty() && self.cli_queue.is_empty() && due(row(&self.clis, "claude").warm_at) && binary_available(&self.cfg.claude_bin) {
+                if self.cfg.claude_keep_warm && self.capacity.warm_room() && self.released_at.map(|t| t.elapsed() >= RELEASE_QUIET).unwrap_or(true) && self.claude.live_count() == 0 && !others_running(&self.clis) && self.running.is_empty() && self.cli_queue.is_empty() && due(cli_row(&self.clis, "claude").warm_at) && binary_available(&self.cfg.claude_bin) {
                     // The process is tied to one session and cwd, so warm the Claude
                     // agent most likely to get the next prompt: the last one used.
                     let candidate = self
@@ -589,7 +589,7 @@ impl Manager {
                         .max_by(|a, b| a.rec.last_user_message_at.as_ref().unwrap_or(&a.rec.updated_at).cmp(b.rec.last_user_message_at.as_ref().unwrap_or(&b.rec.updated_at)))
                         .map(|a| a.rec.id.clone());
                     if let Some(spec) = candidate.and_then(|id| self.spec(&id)) {
-                        row_mut(&mut self.clis, "claude").warm_at = Some(Instant::now());
+                        cli_row_mut(&mut self.clis, "claude").warm_at = Some(Instant::now());
                         if let Err(e) = self.claude.prewarm(&spec) {
                             crate::warn!("claude prewarm failed: {e}");
                         }
@@ -597,11 +597,11 @@ impl Manager {
                 }
             }
             name => {
-                let c = row(&self.clis, name);
+                let c = cli_row(&self.clis, name);
                 let Some(handle) = c.handle.as_ref() else { return };
                 if (c.keep_warm)(&self.cfg) && !self.strained() && !handle.is_running() && !others_running(&self.clis) && due(c.warm_at) && binary_available((c.bin)(&self.cfg)) {
                     let warm = (c.warm)();
-                    row_mut(&mut self.clis, name).warm_at = Some(Instant::now());
+                    cli_row_mut(&mut self.clis, name).warm_at = Some(Instant::now());
                     tokio::spawn(async move {
                         if let Err(e) = warm.await {
                             crate::warn!("{name} warm-up failed: {e}");
@@ -803,7 +803,7 @@ impl Manager {
             // agent's own, the company lead's, then the Token Saver's Caveman /
             // Ponytail prompts.
             system_prompt: {
-                let lead = roles.as_ref().filter(|_| !row(&self.clis, cli_of(&a.rec.provider)).plain).map(crate::company::lead_prompt);
+                let lead = roles.as_ref().filter(|_| !cli_row(&self.clis, cli_of(&a.rec.provider)).plain).map(crate::company::lead_prompt);
                 let parts: Vec<String> = [self.cfg.default_system_prompt.clone(), self.daemon_config.append_system_prompt(), a.rec.system_prompt.clone(), lead, crate::token_saver::system_prompt(&self.cfg)]
                     .into_iter()
                     .flatten()
@@ -931,8 +931,8 @@ impl Manager {
             let Some((id, text)) = self.cli_queue.pop_front() else { break };
             let Some(spec) = self.spec(&id) else { continue };
             self.running.insert(id.clone());
-            if row(&self.clis, cli).handle.is_some() {
-                (row(&self.clis, cli).start)(spec, text);
+            if cli_row(&self.clis, cli).handle.is_some() {
+                (cli_row(&self.clis, cli).start)(spec, text);
                 continue;
             }
             match self.claude.send(spec, text) {
@@ -948,13 +948,13 @@ impl Manager {
 
     /// Whether a turn for `cli` must wait for a dying group: another CLI's, or its own (a start would be refused).
     fn waits_for_stop(&self, cli: &str) -> bool {
-        must_wait_for_stopping(cli, &self.clis) || row(&self.clis, cli).handle.as_ref().is_some_and(|h| h.is_stopping())
+        must_wait_for_stopping(cli, &self.clis) || cli_row(&self.clis, cli).handle.as_ref().is_some_and(|h| h.is_stopping())
     }
 
     /// How many turns `cli` may run at once: its fixed cap, or what the
     /// machine allows right now.
     pub fn slots(&self, cli: &str) -> usize {
-        match (row(&self.clis, cli).max_active)(&self.cfg) {
+        match (cli_row(&self.clis, cli).max_active)(&self.cfg) {
             crate::capacity::Mode::Fixed(n) => n,
             crate::capacity::Mode::Auto => self.capacity.limit(),
         }
@@ -969,7 +969,7 @@ impl Manager {
         let queued = self.cli_queue.len() + self.claude.waiting_count();
         let running = self.running.len();
         let (idle_mb, mut peak_mb) = (self.claude.idle_mb(), self.claude.peak_rss_mb());
-        if let Some(handle) = self.active_cli.and_then(|name| row(&self.clis, name).handle.as_ref()) {
+        if let Some(handle) = self.active_cli.and_then(|name| cli_row(&self.clis, name).handle.as_ref()) {
             peak_mb = peak_mb.max(handle.rss_mb());
         }
         let change = self.capacity.update(running, queued, idle_mb, peak_mb);
@@ -1040,19 +1040,19 @@ impl Manager {
     /// Whether side work (model listing) may start the Codex app-server:
     /// never while Claude Code is the active CLI.
     pub fn codex_may_start(&self) -> bool {
-        (row(&self.clis, "codex").list_may_start)(self.active_cli)
+        (cli_row(&self.clis, "codex").list_may_start)(self.active_cli)
     }
 
     /// Whether model listing may start `opencode serve`: only while OpenCode is the active CLI.
     pub fn opencode_may_start(&self) -> bool {
-        (row(&self.clis, "opencode").list_may_start)(self.active_cli)
+        (cli_row(&self.clis, "opencode").list_may_start)(self.active_cli)
     }
 
     /// Let only `cli` start a process and stop the others. The target is allowed first and each
     /// other row is blocked before it stops, so an in-flight warm-up can't restart it. Always
     /// runs, even with no active CLI recorded yet.
     fn hand_machine_to(&mut self, cli: &'static str) {
-        if let Some(handle) = &row(&self.clis, cli).handle {
+        if let Some(handle) = &cli_row(&self.clis, cli).handle {
             handle.set_allowed(true);
         }
         if cli != "claude" {
@@ -1103,7 +1103,7 @@ impl Manager {
     /// so the next prompt is sent with a summarised (smaller) context.
     fn start_compaction(&mut self, agent_id: &str) {
         // A plain CLI has no compact command to send.
-        if self.agents.get(agent_id).is_some_and(|a| row(&self.clis, cli_of(&a.rec.provider)).plain) {
+        if self.agents.get(agent_id).is_some_and(|a| cli_row(&self.clis, cli_of(&a.rec.provider)).plain) {
             return;
         }
         let (provider, used) = {
@@ -1163,7 +1163,7 @@ impl Manager {
         };
         if !compacting {
             let hit = self.agents.get_mut(agent_id).and_then(|a| a.limit_hit.take());
-            if self.cfg.resume_after_limit && self.agents.get(agent_id).is_some_and(|a| !row(&self.clis, cli_of(&a.rec.provider)).plain) {
+            if self.cfg.resume_after_limit && self.agents.get(agent_id).is_some_and(|a| !cli_row(&self.clis, cli_of(&a.rec.provider)).plain) {
                 let waiting = match &outcome {
                     Err(e) if hit.is_some() || crate::providers::is_usage_limit(e) => {
                         let resets_at = hit.flatten().or_else(|| crate::providers::reset_in_text(e));
@@ -1562,7 +1562,7 @@ impl Manager {
         // A clean slate: a fresh CLI process resumes the session; Codex's turn is interrupted.
         self.running.remove(agent_id);
         self.cli_queue.retain(|(id, _)| id != agent_id);
-        match &row(&self.clis, cli_of(&provider)).handle {
+        match &cli_row(&self.clis, cli_of(&provider)).handle {
             Some(handle) => handle.abandon(agent_id),
             None => self.claude.stop(agent_id),
         }
@@ -1632,8 +1632,8 @@ impl Manager {
             self.finish_turn(agent_id, Ok(Some("canceled before start".into())));
             return;
         }
-        if row(&self.clis, cli).handle.is_some() {
-            (row(&self.clis, cli).interrupt)(agent_id.to_string());
+        if cli_row(&self.clis, cli).handle.is_some() {
+            (cli_row(&self.clis, cli).interrupt)(agent_id.to_string());
         } else if let Some(ready) = self.claude.stop_sub_agents(agent_id) {
             // An interrupt would end the turn but leave background sub-agents running.
             self.send_ready(ready);
@@ -1855,7 +1855,7 @@ impl Manager {
     /// thread, drop the session, and mark the next turn to carry the earlier
     /// conversation. Mode and thinking carry over to their nearest equivalents.
     pub fn switch_provider(&mut self, agent_id: &str, provider: &str, model: Option<String>) -> Result<(), &'static str> {
-        let models = (row(&self.clis, cli_of(provider)).models)();
+        let models = (cli_row(&self.clis, cli_of(provider)).models)();
         if self.claude.holding(agent_id) {
             return Err("background work is still running: wait for it to finish before switching provider");
         }
@@ -2154,7 +2154,7 @@ mod tests {
             (None, "codex", true), (Some("codex"), "codex", true), (Some("claude"), "codex", false), (Some("opencode"), "codex", false),
             (None, "opencode", false), (Some("opencode"), "opencode", true), (Some("claude"), "opencode", false), (Some("codex"), "opencode", false),
         ] {
-            assert_eq!((row(&rows, cli).list_may_start)(active), want, "active {active:?}, listing {cli}");
+            assert_eq!((cli_row(&rows, cli).list_may_start)(active), want, "active {active:?}, listing {cli}");
         }
     }
 
@@ -2253,7 +2253,7 @@ mod tests {
         for cli in ["claude", "codex", "opencode"] {
             assert_eq!(cli_label(cli), old_cli_label(cli), "label {cli}");
             for active in [None, Some("claude"), Some("codex"), Some("opencode")] {
-                assert_eq!((row(&rows, cli).list_may_start)(active), old_may_start(active, cli), "list_may_start active {active:?} listing {cli}");
+                assert_eq!((cli_row(&rows, cli).list_may_start)(active), old_may_start(active, cli), "list_may_start active {active:?} listing {cli}");
                 for stopping in [false, true] {
                     let stub = Stub::new();
                     stub.running.store(stopping, std::sync::atomic::Ordering::SeqCst);
@@ -2272,8 +2272,8 @@ mod tests {
         let rows = cli_rows_for_tests();
         let names: Vec<&str> = rows.iter().map(|r| r.name).collect();
         assert_eq!(names, ["claude", "codex", "opencode"], "Claude first, unique names");
-        assert!(row(&rows, "opencode").plain && !row(&rows, "codex").plain && !row(&rows, "claude").plain);
-        assert!(row(&rows, "claude").handle.is_none() && row(&rows, "codex").handle.is_some());
+        assert!(cli_row(&rows, "opencode").plain && !cli_row(&rows, "codex").plain && !cli_row(&rows, "claude").plain);
+        assert!(cli_row(&rows, "claude").handle.is_none() && cli_row(&rows, "codex").handle.is_some());
     }
 
     #[test]

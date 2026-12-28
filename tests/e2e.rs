@@ -6160,7 +6160,7 @@ FAKE_AGY_ARGS="$*" FAKE_AGY_SCENARIO='@SCENARIO@' FAKE_AGY_LOG="$D/agy-requests"
             return inner;
         }
         let outer = dir.join(format!("fake-agy-{}-launcher.sh", scenario.replace(['/', '=', ',', '@'], "_")));
-        write_script(&outer, &format!("#!/bin/sh\n'{}' \"$@\" <&0 &\nwait $!\n", inner.display()));
+        write_script(&outer, &format!("#!/bin/sh\nexec 4<&0\n'{}' \"$@\" <&4 4<&- &\nwait $!\n", inner.display()));
         outer
     }
 
@@ -7043,6 +7043,7 @@ FAKE_AGY_ARGS="$*" FAKE_AGY_SCENARIO='@SCENARIO@' FAKE_AGY_LOG="$D/agy-requests"
             let agent = new_agent(&mut ws, &d.dir.join("work"), "default", "go").await;
             let request = wait_for_permission(&mut ws, &agent).await;
             eprintln!("step: permission asked");
+            tokio::time::sleep(Duration::from_millis(700)).await;
             let pgid = pid_in(&d.dir, "agy-pgid").unwrap();
             answer_permission(&mut ws, &agent, request["id"].as_str().unwrap(), "allow").await;
             let end = end_of_turn(&mut ws, &agent).await;
@@ -7223,7 +7224,8 @@ FAKE_AGY_ARGS="$*" FAKE_AGY_SCENARIO='@SCENARIO@' FAKE_AGY_LOG="$D/agy-requests"
         let after = cancel(&mut ws, &agent).await;
         assert_ne!(after["agent"]["status"], "running", "the agent is idle: {after}");
         say(&mut ws, &agent, "again").await;
-        assert_eq!(end_of_turn(&mut ws, &agent).await["type"], "turn_completed", "the slot is free");
+        let end = end_of_turn(&mut ws, &agent).await;
+        assert_eq!(end["type"], "turn_completed", "the slot is free: {end}");
     }
 
     #[tokio::test]

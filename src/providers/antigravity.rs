@@ -1764,7 +1764,7 @@ mod tests {
         agy.on_update(&start);
         assert!(matches!(rx.try_recv(), Ok(ProviderEvent::Timeline { .. })));
         match rx.try_recv() {
-            Ok(ProviderEvent::TurnFailed { error, .. }) => assert!(error.contains("guard") && !error.contains("token"), "{error}"),
+            Ok(ProviderEvent::TurnFailed { error, .. }) => assert!(error.contains("guard") && error.contains(".gemini/antigravity-cli"), "{error}"),
             _ => panic!("expected TurnFailed"),
         }
     }

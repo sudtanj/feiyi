@@ -48,6 +48,8 @@ pub enum ProviderEvent {
     BackgroundTurn { agent_id: String },
     /// Process-level exit (Claude) so the pool can free the slot.
     ProcessExited { agent_id: String, generation: u64 },
+    /// An OpenCode process group is confirmed gone; wakes the CLI queue.
+    CliStopped { cli: &'static str },
 }
 
 pub fn claude_modes() -> Value {

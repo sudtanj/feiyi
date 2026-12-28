@@ -87,7 +87,7 @@ fn timed(what: &str, f: impl FnOnce()) {
 /// (everything but timeline items, which buffer or flush themselves).
 fn other_event_agent(ev: &ProviderEvent) -> Option<&str> {
     match ev {
-        ProviderEvent::Timeline { .. } => None,
+        ProviderEvent::Timeline { .. } | ProviderEvent::CliStopped { .. } => None,
         ProviderEvent::SessionStarted { agent_id, .. }
         | ProviderEvent::TurnStarted { agent_id, .. }
         | ProviderEvent::Permission { agent_id, .. }
@@ -1569,6 +1569,7 @@ impl Manager {
                     self.send_deferred_finish(&agent_id);
                 }
             }
+            ProviderEvent::CliStopped { .. } => self.pump(),
         }
     }
 

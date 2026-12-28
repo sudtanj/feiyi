@@ -46,6 +46,17 @@ pub struct Config {
     /// Max Codex turns running at once across all projects (a number or
     /// `auto`); the rest queue.
     pub codex_max_active: crate::capacity::Mode,
+    pub opencode_bin: String,
+    /// How long the shared `opencode serve` stays up with no active turns
+    /// (ignored when `opencode_keep_warm` is on; 0 = never reap).
+    pub opencode_idle: Duration,
+    /// Max OpenCode turns running at once across all projects (a number or
+    /// `auto`); the rest queue.
+    pub opencode_max_active: crate::capacity::Mode,
+    /// Keep `opencode serve` up while OpenCode is the active CLI.
+    pub opencode_keep_warm: bool,
+    /// Fixed port for `opencode serve`; None picks a free one.
+    pub opencode_port: Option<u16>,
     /// Auto capacity: memory budgeted per agent (MB), the most agents it may
     /// run at once, and how long the machine must stay calm before one more.
     pub agent_mb: u64,
@@ -140,6 +151,16 @@ fn env_level(key: &str, levels: &[&str]) -> Option<String> {
     Some("ultra".into())
 }
 
+/// A usable TCP port; anything else warns and gives None.
+fn parse_port(v: Option<&str>) -> Option<u16> {
+    let v = v?;
+    let port = v.parse::<u16>().ok().filter(|p| *p != 0);
+    if port.is_none() {
+        crate::warn!("PASEO_OPENCODE_PORT={v} is not a usable port; picking a free one");
+    }
+    port
+}
+
 impl Config {
     pub fn load(args: &[String]) -> Config {
         let home = env("PASEO_LITE_HOME").map(PathBuf::from).unwrap_or_else(|| {
@@ -188,6 +209,11 @@ impl Config {
             claude_keep_warm: env_bool("PASEO_CLAUDE_KEEP_WARM").unwrap_or(true),
             codex_idle: env_secs("PASEO_CODEX_IDLE_SECS", 300),
             codex_max_active: crate::capacity::Mode::parse(env("PASEO_CODEX_MAX_ACTIVE").as_deref()),
+            opencode_bin: env("PASEO_OPENCODE_BIN").unwrap_or_else(|| "opencode".into()),
+            opencode_idle: env_secs("PASEO_OPENCODE_IDLE_SECS", 300),
+            opencode_max_active: crate::capacity::Mode::parse(env("PASEO_OPENCODE_MAX_ACTIVE").as_deref()),
+            opencode_keep_warm: env_bool("PASEO_OPENCODE_KEEP_WARM").unwrap_or(true),
+            opencode_port: parse_port(env("PASEO_OPENCODE_PORT").as_deref()),
             agent_mb: env("PASEO_AGENT_MB").and_then(|v| v.parse().ok()).unwrap_or(300).max(50),
             auto_max_agents: env("PASEO_AUTO_MAX_AGENTS").and_then(|v| v.parse().ok()).unwrap_or(8).max(1),
             auto_stable: env_secs("PASEO_AUTO_STABLE_SECS", 150),
@@ -224,6 +250,35 @@ impl Config {
             ponytail: env_level("PASEO_PONYTAIL", crate::token_saver::prompts::PONYTAIL_LEVELS),
             rtk: true,
             backup,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn opencode_defaults() {
+        for var in ["PASEO_OPENCODE_BIN", "PASEO_OPENCODE_KEEP_WARM", "PASEO_OPENCODE_IDLE_SECS", "PASEO_OPENCODE_MAX_ACTIVE", "PASEO_OPENCODE_PORT"] {
+            assert!(std::env::var(var).is_err(), "{var} is set in the test environment");
+        }
+        let cfg = Config::load(&[]);
+        assert_eq!(cfg.opencode_bin, "opencode");
+        assert!(cfg.opencode_keep_warm);
+        assert_eq!(cfg.opencode_idle, Duration::from_secs(300));
+        assert_eq!(cfg.opencode_max_active, crate::capacity::Mode::Auto);
+        assert_eq!(cfg.opencode_port, None);
+        assert_eq!((cfg.opencode_keep_warm, cfg.opencode_idle, cfg.opencode_max_active), (cfg.codex_keep_warm, cfg.codex_idle, cfg.codex_max_active), "same defaults as the Codex variables");
+    }
+
+    #[test]
+    fn parse_port_accepts_only_a_usable_port() {
+        assert_eq!(parse_port(Some("8123")), Some(8123));
+        assert_eq!(parse_port(Some("65535")), Some(65535));
+        assert_eq!(parse_port(Some("1")), Some(1));
+        for bad in [Some("0"), Some("70000"), Some("65536"), Some("abc"), Some(""), Some("-1"), Some("12.5"), Some("8123x"), None] {
+            assert_eq!(parse_port(bad), None, "{bad:?}");
         }
     }
 }

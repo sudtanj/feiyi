@@ -325,9 +325,10 @@ pub struct Manager {
     pub claude: ClaudePool,
     pub codex: Codex,
     pub opencode: OpenCode,
+    pub antigravity: Antigravity,
     /// One row per CLI, Claude first; see `Cli`.
     clis: Vec<Cli>,
-    /// The one CLI allowed to have a process ("claude" / "codex" / "opencode"). Switching
+    /// The one CLI allowed to have a process ("claude" / "codex" / "opencode" / "antigravity"). Switching
     /// stops the other CLI first, so the two never run side by side.
     pub active_cli: Option<&'static str>,
     /// Agents whose turn currently holds a slot on the active CLI.

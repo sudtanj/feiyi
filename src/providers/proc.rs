@@ -129,9 +129,8 @@ pub fn descendants_in(stats: &[StatLine], leader: i32) -> Vec<i32> {
     while next < found.len() {
         let parent = found[next];
         next += 1;
-        for s in stats.iter().filter(|s| s.ppid == parent && !found.contains(&s.pid)) {
-            found.push(s.pid);
-        }
+        let children: Vec<i32> = stats.iter().filter(|s| s.ppid == parent && !found.contains(&s.pid)).map(|s| s.pid).collect();
+        found.extend(children);
     }
     found.remove(0);
     found

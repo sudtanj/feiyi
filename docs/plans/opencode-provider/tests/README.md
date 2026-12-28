@@ -1,6 +1,6 @@
 # OpenCode provider: test-first tests
 
-Nothing here was compiled or run (no cargo on the planning VM). `tests/e2e.rs` tests carry `#[ignore = "test-first"]`; remove the marker as the step that makes each pass lands, and run them with `cargo test --test e2e -- --ignored opencode`. The `.rs` files in this directory are not built: paste each into the module named in its first line when that plan step lands. Files for modules that already have tests are fragments for the existing `mod tests`; the new modules (`http1`, `opencode_http`, `opencode_events`, `opencode`) are complete `mod tests` blocks and `config` is a new block at the end of `src/config.rs`.
+Written before the code, on a VM with no cargo. All of it has since landed; see Status at the end. The `.rs` files that remain here are not built. Files for modules that already have tests are fragments for the existing `mod tests`; the new modules (`http1`, `opencode_http`, `opencode_events`, `opencode`) are complete `mod tests` blocks and `config` is a new block at the end of `src/config.rs`.
 
 Names marked ASSUMED in the files are signatures the plan leaves open: `spawn_with_retries`, `kill_group_with`, `prompt_body`, `sum_rss_mb`, `must_wait_for_opencode`, the `State` field types, `opencode_env`'s argument type. Keep the behaviour, change the call.
 
@@ -81,8 +81,12 @@ Also: `http1::*` (hardening, push wrapper tests in `push.rs`), `opencode_http::s
 - Plan conflicts found: section 10 (AC 6) says the neutral cwd is `home/opencode-cwd`, D17 says `<runtime dir>/feiyi-opencode-<uid>` outside the state dir (the tests follow D17); the plan's `opencode_env` test says "first fourteen names" but lists fifteen (the tests allow fifteen).
 - No real OpenCode ran: every shape in the fake is the plan's guess (plan section 12).
 
-## Status after steps 1 to 5
+## Status
 
-Pasted and deleted from this directory: `http1.rs`, `push.rs`, `opencode_http.rs`, `opencode_events.rs`, `usage.rs`, `guard.rs`, `mcp.rs`, and `config.rs` except `the_readme_lists_the_five_variables_with_their_defaults`, which stays in `config.rs` here until step 10 adds the README rows. Left: `opencode.rs`, `manager.rs`, `providers_mod.rs`.
+Every unit test file was pasted into its module and deleted from this directory. The e2e tests in `tests/e2e.rs` run in CI without the `test-first` marker; `fake_opencode_server` stays `#[ignore]` at the top level because it is the fake's binary, and `opencode_real_binary` stays ignored (it needs a real install).
 
-`redact` lives in `providers/opencode_http.rs` (the client needs it in step 3), so the `redact_*` tests in `opencode.rs` need `use super::opencode_http::redact;` in the adapter module.
+Deviations from the pre-written tests:
+
+- `opencode_model_cache_survives_restart_and_corrupt_file_is_rebuilt`: with a corrupt cache and OpenCode as the last-used CLI, listing starts the server and returns the rebuilt list, so the test expects 4 models instead of `[]`.
+- `status_has_no_secret`: `debug_status` shows only the exit status in `lastExit`, not the output tail.
+- `debug_status.version` is `null`: running `opencode --version` through the fake would add a spawn to the spawn counts the tests assert.

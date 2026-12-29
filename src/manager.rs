@@ -2413,16 +2413,16 @@ mod tests {
             s
         };
         for _ in 0..300 {
-            let stubs: Vec<Arc<Stub>> = (0..3).map(|_| Stub::new()).collect();
-            let names = ["claude", "codex", "opencode"];
+            let stubs: Vec<Arc<Stub>> = (0..4).map(|_| Stub::new()).collect();
+            let names = ["claude", "codex", "opencode", "antigravity"];
             let rows: Vec<Cli> = names.iter().zip(&stubs).map(|(n, h)| Cli::stub(*n, h.clone())).collect();
             let mut active: Option<usize> = None;
             for _ in 0..30 {
-                let want = (next() % 3) as usize;
+                let want = (next() % 4) as usize;
                 let waits = must_wait_for_stopping(names[want], &rows);
                 assert_eq!(waits, stubs.iter().enumerate().any(|(i, s)| i != want && s.is_stopping()));
                 if waits {
-                    if let Some(i) = (0..3).find(|i| stubs[*i].is_stopping()) {
+                    if let Some(i) = (0..4).find(|i| stubs[*i].is_stopping()) {
                         stubs[i].stopping.store(false, std::sync::atomic::Ordering::SeqCst);
                     }
                     continue;

@@ -181,7 +181,7 @@ pub(crate) fn names_secret_path_budget(text: &str, cwd: &str, home: &str, state:
         }
         let mut command = words.as_slice();
         while let [first, rest @ ..] = command {
-            if !matches!(*first, "{" | "!" | "then" | "do" | "else" | "builtin" | "command" | "sudo") {
+            if !matches!(*first, "{" | "!" | "if" | "while" | "until" | "then" | "do" | "else" | "time" | "exec" | "builtin" | "command" | "sudo") {
                 break;
             }
             command = rest;
@@ -400,6 +400,7 @@ mod tests {
         let (home, state) = ("/home/u", "/home/u/.paseo-lite");
         assert!(names_secret_path_in("if true; then cd ~/.gemini; cat antigravity-cli/token; fi", "/home/u/p", home, state));
         assert!(names_secret_path_in("sudo cd ~/.gemini && cat antigravity-cli/token", "/p", home, state));
+        assert!(names_secret_path_in("if cd ~/.gemini; then cat antigravity-cli/token; fi", "/p", home, state));
         assert!(names_secret_path_in("cat antigravity-cli; cd ~/.gemini; cat antigravity-cli", "/p", home, state), "a repeated word under another directory is checked again");
     }
 

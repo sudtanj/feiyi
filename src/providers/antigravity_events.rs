@@ -187,9 +187,9 @@ pub fn redact(text: &str, secrets: &[&str]) -> String {
     redact_tokens(&redact_bearer(&out))
 }
 
-/// Characters of a token value: Google keys, OAuth and bearer tokens, base64url.
+/// Characters of a token value: Google keys, OAuth and bearer tokens, base64url, form-encoded.
 fn is_token_char(c: char) -> bool {
-    c.is_ascii_alphanumeric() || "._~+/=_-".contains(c)
+    c.is_ascii_alphanumeric() || "._~+/=%-".contains(c)
 }
 
 /// Google access tokens (`ya29.` and 20 token characters), API keys (`AIza` and 35) and the value
@@ -230,14 +230,21 @@ fn redact_tokens(text: &str) -> String {
     out
 }
 
-/// The run of token characters after `Bearer `, when it is at least 16 long.
+/// The run of token characters after `Bearer`, whitespace and an optional quote, when it is at least 16 long.
 fn redact_bearer(text: &str) -> String {
-    const KEY: &str = "bearer ";
+    const KEY: &str = "bearer";
     let lower = text.to_ascii_lowercase();
     let mut out = String::with_capacity(text.len());
     let mut done = 0;
     while let Some(at) = lower[done..].find(KEY) {
-        let value = done + at + KEY.len();
+        let after = done + at + KEY.len();
+        let blank = text[after..].find(|c: char| !c.is_whitespace()).unwrap_or(text.len() - after);
+        if blank == 0 {
+            out.push_str(&text[done..after]);
+            done = after;
+            continue;
+        }
+        let value = after + blank + usize::from(text[after + blank..].starts_with(['"', '\'']));
         let end = text[value..].find(|c: char| !is_token_char(c)).map_or(text.len(), |n| value + n);
         out.push_str(&text[done..value]);
         if end - value >= 16 {
@@ -1112,6 +1119,9 @@ mod tests {
         assert!(!redact("\u{65e5}k\u{65e5}k", &["k"]).contains('k'), "multibyte neighbours stay on character boundaries");
         assert_eq!(redact("a Bearer", &[]), "a Bearer");
         assert_eq!(redact("a bearer  x", &[]), "a bearer  x", "no token right after the single space: nothing to cut");
+        for spaced in ["Bearer\n\taaaaaaaaaaaaaaaa end", "Bearer \"aaaaaaaaaaaaaaaa\" end", "Bearer 'aaaaaaaaaaaaaaaa' end"] {
+            assert!(!redact(spaced, &[]).contains("aaaa") && redact(spaced, &[]).ends_with(" end"), "{spaced:?}");
+        }
         let two = redact("Bearer aaaaaaaaaaaaaaaa and BEARER bbbbbbbbbbbbbbbb", &[]);
         assert!(!two.contains("aaaa") && !two.contains("bbbb") && two.contains("and"), "{two}");
     }
@@ -1412,6 +1422,7 @@ mod tests {
             (r#"{\"refresh_token\":\"1//0gEscapedValue123\",\"a\":1}"#, "1//0gEscapedValue123"),
             ("refresh_token=abcdef1234567890&grant=x", "abcdef1234567890"),
             ("REFRESH_TOKEN: abcdef1234567890", "abcdef1234567890"),
+            ("refresh_token=1%2F%2F0gAbcdefghijklmnop&grant=x", "1%2F%2F0gAbcdefghijklmnop"),
         ] {
             let out = redact(text, &[]);
             assert!(!out.contains(gone) && out.contains(MARK), "{text} -> {out}");

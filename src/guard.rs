@@ -413,7 +413,7 @@ mod tests {
         assert!(names_secret_path_folded("cat /home/x/.Gemini/Antigravity-CLI/token", state, true));
         assert!(names_secret_path_folded("cat /HOME/X/.PASEO-LITE/claude-mcp.json", state, true));
         assert!(!names_secret_path_folded("cat /home/x/.Gemini/Antigravity-CLI/token", state, false));
-        assert!(!names_secret_path_folded("cat /home/x/.paseo-lite/Roles/a.md", state, false));
+        assert!(!names_secret_path_folded("cat /HOME/X/.PASEO-LITE/claude-mcp.json", state, false));
         assert!(!names_secret_path_folded("cat /home/x/project/README.md", state, true));
         assert_eq!(names_secret_path("cat /home/x/.SSH/id_rsa", state), cfg!(target_os = "macos"));
     }

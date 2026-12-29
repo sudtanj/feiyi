@@ -18,6 +18,7 @@ const MAX_BOOKED: usize = 256;
 const MAX_FORM_TEXT: usize = 4096;
 const MAX_WALK_DEPTH: usize = 32;
 const MAX_WALK_STRINGS: usize = 4096;
+const MAX_WALK_WORDS: usize = 20_000;
 const MAX_TIMEOUT_SECS: u64 = 86_400;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -186,26 +187,36 @@ pub fn redact(text: &str, secrets: &[&str]) -> String {
     redact_tokens(&redact_bearer(&out))
 }
 
-/// Google access tokens (`ya29.`), API keys (`AIza`) and the value after `refresh_token` (as JSON,
-/// a form field or `key=value`), each replaced by a marker.
+/// Characters of a token value: Google keys, OAuth and bearer tokens, base64url.
+fn is_token_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || "._~+/=_-".contains(c)
+}
+
+/// Google access tokens (`ya29.` and 20 token characters), API keys (`AIza` and 35) and the value
+/// of at least 16 token characters after `refresh_token` (as JSON, a form field or `key=value`),
+/// each replaced by a marker. Shorter or differently shaped text is prose and stays.
 fn redact_tokens(text: &str) -> String {
-    const MIN_TOKEN: usize = 10;
     let lower = text.to_ascii_lowercase();
-    let end_of = |from: usize| text[from..].find(|c: char| c.is_whitespace() || "\"'\\,&};<>".contains(c)).map_or(text.len(), |n| from + n);
+    let run = |from: usize, ok: fn(char) -> bool| text[from..].find(|c: char| !ok(c)).map_or(text.len(), |n| from + n);
     let mut out = String::with_capacity(text.len());
     let (mut done, mut at) = (0, 0);
     while at < text.len() {
-        let rest = &lower[at..];
-        let start = if text[at..].starts_with("ya29.") || text[at..].starts_with("AIza") {
-            Some(at)
-        } else if rest.starts_with("refresh_token") {
+        let word_start = text[..at].chars().next_back().map_or(true, |c| !(c.is_ascii_alphanumeric() || c == '_'));
+        let span = if word_start && text[at..].starts_with("AIza") {
+            Some((at, run(at + 4, |c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-')))).filter(|(s, e)| e - s >= 4 + 35)
+        } else if word_start && text[at..].starts_with("ya29.") {
+            Some((at, run(at + 5, is_token_char))).filter(|(s, e)| e - s >= 5 + 20)
+        } else if lower[at..].starts_with("refresh_token") {
             let from = at + "refresh_token".len();
             let gap = text[from..].find(|c: char| !(c.is_whitespace() || matches!(c, '"' | '\'' | '\\' | ':' | '='))).map_or(text.len() - from, |n| n);
-            text[from..from + gap].contains([':', '=']).then_some(from + gap)
+            let value = from + gap;
+            let end = run(value, is_token_char);
+            let delimited = text[end..].chars().next().map_or(true, |c| c.is_whitespace() || "\"'\\,&};<>".contains(c));
+            (text[from..value].contains([':', '=']) && delimited && end - value >= 16).then_some((value, end))
         } else {
             None
         };
-        match start.map(|s| (s, end_of(s))).filter(|(s, e)| e - s >= MIN_TOKEN) {
+        match span {
             Some((s, e)) => {
                 out.push_str(&text[done..s]);
                 out.push_str(MARK);
@@ -219,6 +230,7 @@ fn redact_tokens(text: &str) -> String {
     out
 }
 
+/// The run of token characters after `Bearer `, when it is at least 16 long.
 fn redact_bearer(text: &str) -> String {
     const KEY: &str = "bearer ";
     let lower = text.to_ascii_lowercase();
@@ -226,12 +238,14 @@ fn redact_bearer(text: &str) -> String {
     let mut done = 0;
     while let Some(at) = lower[done..].find(KEY) {
         let value = done + at + KEY.len();
-        let end = text[value..].find(char::is_whitespace).map_or(text.len(), |n| value + n);
+        let end = text[value..].find(|c: char| !is_token_char(c)).map_or(text.len(), |n| value + n);
         out.push_str(&text[done..value]);
-        if end > value {
+        if end - value >= 16 {
             out.push_str(MARK);
+            done = end;
+        } else {
+            done = value;
         }
-        done = end;
     }
     out.push_str(&text[done..]);
     out
@@ -268,17 +282,19 @@ pub struct Leaf {
 
 /// The text of the first leaf that names a secret path in any spelling, or a command leaf that
 /// reads a secret variable. A text over `MAX_FORM_TEXT` gets the substring check only, not the
-/// per-word path resolution. `None` leaves (`guarded_texts` gave up) hit too. Shared by the
-/// permission verdict and the check of tool calls `agy` runs unasked.
+/// per-word path resolution. `None` leaves (`guarded_texts` gave up) hit too, and so does the leaf
+/// where the words checked across the whole call pass `MAX_WALK_WORDS`. Shared by the permission
+/// verdict and the check of tool calls `agy` runs unasked.
 pub fn secret_in(leaves: Option<&[Leaf]>, cwd: &str, home: &str, state_dir: &str) -> Option<String> {
     let Some(leaves) = leaves else { return Some("an input too large to check".to_string()) };
     let real_state = std::fs::canonicalize(state_dir).map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|_| state_dir.to_string());
     let states = [state_dir, real_state.as_str()];
+    let mut words_left = MAX_WALK_WORDS;
     leaves
         .iter()
         .find(|leaf| {
             let text = leaf.text.as_str();
-            let path = if text.len() > MAX_FORM_TEXT { states.iter().any(|s| crate::guard::names_secret_path(text, s)) } else { states.iter().any(|s| crate::guard::names_secret_path_in(text, cwd, home, s)) };
+            let path = if text.len() > MAX_FORM_TEXT { states.iter().any(|s| crate::guard::names_secret_path(text, s)) } else { states.iter().any(|s| crate::guard::names_secret_path_budget(text, cwd, home, s, &mut words_left)) };
             path || (leaf.command && crate::guard::reads_secret_env(text))
         })
         .map(|leaf| leaf.text.clone())
@@ -894,7 +910,7 @@ mod tests {
         let text = acp_error(&e);
         assert!(text.contains("boom happened") && !text.contains("ya29") && !text.contains("trace"), "{text}");
         assert!(acp_error(&json!({ "code": 1, "message": "x".repeat(2000) })).len() <= 500 + 64, "clipped near 500 chars");
-        assert!(!acp_error(&json!({ "code": 1, "message": "failed with Bearer abc.def-123 token" })).contains("abc.def-123"));
+        assert!(!acp_error(&json!({ "code": 1, "message": "failed with Bearer abc.def-123.456789xyz token" })).contains("abc.def-123.456789xyz"));
         assert!(!acp_error(&json!({})).is_empty(), "a message-less error still says something");
     }
 
@@ -921,7 +937,7 @@ mod tests {
         let key = "AIzaSyFAKE-secret-0001";
         assert!(!redact(&format!("a {key} b {key}"), &[key]).contains(key));
         assert!(!redact(&format!("{key}{key}"), &[key]).contains(key));
-        assert!(!redact("Authorization: Bearer sk-abc.DEF_123 end", &[]).contains("sk-abc.DEF_123"));
+        assert!(!redact("Authorization: Bearer sk-abc.DEF_123-456789 end", &[]).contains("sk-abc.DEF_123"));
         assert_eq!(redact("nothing here", &[key]), "nothing here");
         assert_eq!(redact("text", &[""]), "text", "an empty secret does not mangle the text");
     }
@@ -1096,8 +1112,8 @@ mod tests {
         assert!(!redact("\u{65e5}k\u{65e5}k", &["k"]).contains('k'), "multibyte neighbours stay on character boundaries");
         assert_eq!(redact("a Bearer", &[]), "a Bearer");
         assert_eq!(redact("a bearer  x", &[]), "a bearer  x", "no token right after the single space: nothing to cut");
-        let two = redact("Bearer aaa and BEARER bbb", &[]);
-        assert!(!two.contains("aaa") && !two.contains("bbb") && two.contains("and"), "{two}");
+        let two = redact("Bearer aaaaaaaaaaaaaaaa and BEARER bbbbbbbbbbbbbbbb", &[]);
+        assert!(!two.contains("aaaa") && !two.contains("bbbb") && two.contains("and"), "{two}");
     }
 
     #[test]
@@ -1252,6 +1268,14 @@ mod tests {
         assert_eq!(secret_in(Some(&texts[..1]), CWD, HOME, STATE), None);
     }
 
+    #[test]
+    fn secret_in_fails_closed_past_the_word_budget_of_a_whole_call() {
+        let leaves: Vec<Leaf> = (0..70).map(|l| Leaf { text: (0..500).map(|w| format!("w{l}x{w}")).collect::<Vec<_>>().join(" "), command: false }).collect();
+        assert!(leaves.iter().all(|l| l.text.len() <= MAX_FORM_TEXT));
+        assert!(secret_in(Some(&leaves), CWD, HOME, STATE).is_some(), "35000 distinct words");
+        assert_eq!(secret_in(Some(&leaves[..15]), CWD, HOME, STATE), None, "7500 words fit");
+    }
+
     fn call(raw_input: Value) -> Value {
         json!({ "toolCall": { "kind": "other", "rawInput": raw_input } })
     }
@@ -1381,18 +1405,20 @@ mod tests {
     fn redact_masks_google_tokens_and_refresh_token_values() {
         for (text, gone) in [
             ("token ya29.a0AfH6SMBxxxxxxxxxxxx end", "ya29.a0AfH6SMBxxxxxxxxxxxx"),
-            ("key=AIzaSyA1234567890abcdefghijklmnop&x=1", "AIzaSyA1234567890abcdefghijklmnop"),
+            ("ya29.a0AfH6SMBxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx", "ya29.a0AfH6SMB"),
+            (r#"{"refresh_token":"1//0abcdefghijklmnop"}"#, "1//0abcdefghijklmnop"),
+            ("key=AIzaSyA1234567890abcdefghijklmnopqrstuvwxyz&x=1", "AIzaSyA1234567890abcdefghijklmnopqrstuvwxyz"),
             (r#"{"refresh_token": "1//0gRefreshValue-_x", "n": 1}"#, "1//0gRefreshValue-_x"),
-            (r#"{\"refresh_token\":\"1//0gEscaped\",\"a\":1}"#, "1//0gEscaped"),
-            ("refresh_token=abcdef123456&grant=x", "abcdef123456"),
-            ("REFRESH_TOKEN: abcdef123456", "abcdef123456"),
+            (r#"{\"refresh_token\":\"1//0gEscapedValue123\",\"a\":1}"#, "1//0gEscapedValue123"),
+            ("refresh_token=abcdef1234567890&grant=x", "abcdef1234567890"),
+            ("REFRESH_TOKEN: abcdef1234567890", "abcdef1234567890"),
         ] {
             let out = redact(text, &[]);
             assert!(!out.contains(gone) && out.contains(MARK), "{text} -> {out}");
         }
-        assert_eq!(redact("key=AIzaSyA1234567890abcdefghijklmnop&x=1", &[]), "key=[redacted]&x=1");
-        assert_eq!(redact(r#"{"refresh_token": "abcdef123456", "n": 1}"#, &[]), r#"{"refresh_token": "[redacted]", "n": 1}"#);
-        for plain in ["the refresh_token flow is documented", "AIza", "ya29.", "refresh_token=", "AIza short", "refresh_token: x", "caf\u{e9} ya29"] {
+        assert_eq!(redact("key=AIzaSyA1234567890abcdefghijklmnopqrstuvwxyz&x=1", &[]), "key=[redacted]&x=1");
+        assert_eq!(redact(r#"{"refresh_token": "abcdef1234567890", "n": 1}"#, &[]), r#"{"refresh_token": "[redacted]", "n": 1}"#);
+        for plain in ["use a Bearer token", "Authorization: Bearer ${TOKEN}", "AIzaWidgetFactory", "refresh_token = load_refresh_token_from_disk();", "AIzaSyShortKey", "ya29.short", "Bearer abc.def-123", "the refresh_token flow is documented", "AIza", "ya29.", "refresh_token=", "AIza short", "refresh_token: x", "caf\u{e9} ya29"] {
             assert_eq!(redact(plain, &[]), plain, "{plain}");
         }
     }

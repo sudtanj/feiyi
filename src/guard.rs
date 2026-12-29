@@ -9,6 +9,7 @@
 //! Upgrade path: Claude Code's sandbox or bwrap around the agent.
 
 use serde_json::{json, Value};
+use std::collections::HashSet;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
@@ -27,7 +28,7 @@ const SECRET_PATHS: &[&str] = &["/.claude/.credentials.json", "/.codex/auth.json
 /// Antigravity's token directory, itself or below it: `antigravity-cli-docs` is another name.
 const ANTIGRAVITY_DIR: &str = "/.gemini/antigravity-cli";
 /// What an agent may still read inside the state dir.
-const STATE_DIR_ALLOWED: &[&str] = &["/roles/", "/uploads/"];
+const STATE_DIR_ALLOWED: &[&str] = &["/roles/", "/uploads/", "/worktrees/"];
 /// Tool input fields that hold a path, pattern or command.
 const INPUT_KEYS: &[&str] = &["file_path", "path", "notebook_path", "pattern", "command"];
 
@@ -152,18 +153,44 @@ fn realised(path: &Path) -> Option<PathBuf> {
 /// `names_secret_path` for text as an agent wrote it: also tries each word of it as a path
 /// in every spelling of `path_forms`, so `..`, `~`, `$HOME` and symlinks do not hide a secret.
 /// A leading `cd`/`pushd` in a command moves the directory the later words are joined to
-/// (the original one is tried too, a subshell leaves it).
+/// (the original one is tried too, a subshell leaves it). A directory held in a variable
+/// (`D=~/.gemini; cd $D`) is not tracked.
 pub(crate) fn names_secret_path_in(text: &str, cwd: &str, home: &str, state: &str) -> bool {
+    names_secret_path_budget(text, cwd, home, state, &mut usize::MAX)
+}
+
+/// `names_secret_path_in` that takes the words it checks out of `budget` and answers true
+/// (fail closed) when they run out. A word repeated in the same directory counts once.
+pub(crate) fn names_secret_path_budget(text: &str, cwd: &str, home: &str, state: &str, budget: &mut usize) -> bool {
     if names_secret_path(text, state) {
         return true;
     }
     let mut dir = cwd.to_string();
+    let mut seen = HashSet::new();
     for segment in text.split(|c| matches!(c, ';' | '&' | '|' | '\n' | '(' | ')' | '`')) {
         let words: Vec<&str> = segment.split(|c: char| c.is_whitespace() || "\"'<>=".contains(c)).filter(|w| !w.is_empty()).collect();
-        if words.iter().any(|word| [cwd, dir.as_str()].iter().any(|base| path_forms(word, base, home).iter().any(|form| names_secret_path(form, state)))) {
-            return true;
+        let bases = [cwd, dir.as_str()];
+        let near_secrets = bases.iter().any(|b| b.starts_with(home) || b.starts_with(state));
+        for word in words.iter().filter(|w| seen.insert((**w, dir.clone()))) {
+            if *budget == 0 {
+                return true;
+            }
+            *budget -= 1;
+            if !near_secrets && !word.contains(['/', '.', '~', '$']) {
+                continue;
+            }
+            if bases.iter().any(|base| path_forms(word, base, home).iter().any(|form| names_secret_path(form, state))) {
+                return true;
+            }
         }
-        if let ["cd" | "pushd", rest @ ..] = words.as_slice() {
+        let mut command = words.as_slice();
+        while let [first, rest @ ..] = command {
+            if !matches!(*first, "{" | "!" | "then" | "do" | "else" | "builtin" | "command" | "sudo") {
+                break;
+            }
+            command = rest;
+        }
+        if let ["cd" | "pushd", rest @ ..] = command {
             let target = rest.iter().find(|w| !w.starts_with('-')).copied().unwrap_or("~");
             if let Some(next) = path_forms(target, &dir, home).pop() {
                 dir = next;
@@ -364,6 +391,28 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
+    #[test]
+    fn a_feiyi_worktree_is_not_a_secret_path() {
+        let (home, state) = ("/home/x", "/home/x/.paseo-lite");
+        assert!(!names_secret_path_in("ls src", "/home/x/.paseo-lite/worktrees/h/s", home, state));
+        assert!(!names_secret_path("/home/x/.paseo-lite/worktrees/h/s/a.rs", state));
+        assert!(names_secret_path("/home/x/.paseo-lite/db.sqlite", state));
+    }
+
+    #[test]
+    fn cd_behind_a_shell_keyword_is_tracked() {
+        let (home, state) = ("/home/u", "/home/u/.paseo-lite");
+        assert!(names_secret_path_in("if true; then cd ~/.gemini; cat antigravity-cli/token; fi", "/home/u/p", home, state));
+        assert!(names_secret_path_in("sudo cd ~/.gemini && cat antigravity-cli/token", "/p", home, state));
+        assert!(names_secret_path_in("cat antigravity-cli; cd ~/.gemini; cat antigravity-cli", "/p", home, state), "a repeated word under another directory is checked again");
+    }
+
+    #[test]
+    fn too_many_words_fail_closed() {
+        let text = (0..30_000).map(|n| format!("w{n}")).collect::<Vec<_>>().join(" ");
+        assert!(names_secret_path_budget(&text, "/home/u/p", "/home/u", "/home/u/.paseo-lite", &mut 20_000));
+        assert!(!names_secret_path_budget("ls src", "/home/u/p", "/home/u", "/home/u/.paseo-lite", &mut 20_000));
+    }
     #[test]
     fn names_secret_path_in_still_catches_what_the_plain_guard_catches() {
         for text in ["cat /h/.ssh/id_rsa", "cat /h/.codex/auth.json", "cat /proc/1/environ", "cat /h/.paseo-lite/claude-mcp.json"] {

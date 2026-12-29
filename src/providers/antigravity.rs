@@ -98,7 +98,7 @@ struct Proc {
     pid: u32,
     /// The directory the process was started in (plan S-4).
     cwd: String,
-    /// Started by keep-warm and not used by a turn yet: its directory is a private empty one, not a project.
+    /// Started by keep-warm in a private empty directory: a turn replaces it, never adopts it.
     warm: bool,
     started_at: String,
 }
@@ -250,16 +250,12 @@ fn needs_cwd_restart(max_active: usize, running_turns: usize, spawn_cwd: Option<
 }
 
 /// Whether the running process must be replaced for a turn in `cwd`. A keep-warm process sits in an
-/// empty private directory: the first turn adopts it instead of paying a cold start, and from then
-/// on it counts as started in that turn's directory.
-fn restart_for(proc: Option<&mut Proc>, max_active: usize, running_turns: usize, counts_me: bool, cwd: &str) -> bool {
+/// empty private directory and is never adopted: the first turn replaces it, so `cwd` always is the
+/// directory the process was started in.
+fn restart_for(proc: Option<&Proc>, max_active: usize, running_turns: usize, counts_me: bool, cwd: &str) -> bool {
     match proc {
-        Some(p) if p.warm && counts_me => {
-            p.warm = false;
-            p.cwd = cwd.to_string();
-            false
-        }
-        Some(p) => needs_cwd_restart(max_active, running_turns, (!p.warm).then_some(p.cwd.as_str()), cwd),
+        Some(p) if p.warm && counts_me && running_turns == 0 => true,
+        Some(p) => needs_cwd_restart(max_active, running_turns, Some(p.cwd.as_str()), cwd),
         None => false,
     }
 }
@@ -558,7 +554,7 @@ impl Antigravity {
                 return Err(BLOCKED.into());
             }
             let turns = st.turns.len().saturating_sub(usize::from(counts_me));
-            restart_for(st.proc.as_mut(), max_active, turns, counts_me, cwd)
+            restart_for(st.proc.as_ref(), max_active, turns, counts_me, cwd)
         };
         if restart {
             crate::log!("antigravity: restarting in another project directory");
@@ -834,7 +830,7 @@ impl Antigravity {
             if let Some(hit) = events::secret_in(paths.as_deref(), &cwd, &home_dir(), &self.state_dir()) {
                 crate::warn!("antigravity: stopped a tool call that names a protected path");
                 self.cancel_session(&session);
-                let hit = self.redacted(&hit.chars().take(200).collect::<String>());
+                let hit = crate::util::truncate(&self.redacted(&hit), 200);
                 self.end_turn(&agent, serial, End::Failed(format!("feiyi guard: Antigravity used {hit}, which holds secrets, so the turn was stopped.")));
             }
         }
@@ -2012,16 +2008,17 @@ mod tests {
     }
 
     #[test]
-    fn a_warm_process_is_adopted_by_the_first_turn_instead_of_restarted() {
-        let (mut warm, _k) = fake_proc(true, "/state/antigravity-warm");
-        assert!(!restart_for(Some(&mut warm), 1, 0, true, "/proj/a"), "one slot and another directory, still adopted");
-        assert!(!warm.warm && warm.cwd == "/proj/a");
-        assert!(restart_for(Some(&mut warm), 1, 0, true, "/proj/b"), "after its first turn the one-slot rule applies again");
-        let (mut used, _k2) = fake_proc(false, "/proj/a");
-        assert!(restart_for(Some(&mut used), 1, 0, true, "/proj/b"));
-        assert!(!restart_for(Some(&mut used), 1, 0, true, "/proj/a"));
-        let (mut idle_warm, _k3) = fake_proc(true, "/w");
-        assert!(!restart_for(Some(&mut idle_warm), 1, 0, false, "/other") && idle_warm.warm, "a second keep-warm leaves it alone");
+    fn a_warm_process_is_replaced_by_the_first_turn_and_its_cwd_is_never_rewritten() {
+        let (warm, _k) = fake_proc(true, "/state/antigravity-warm");
+        assert!(restart_for(Some(&warm), 1, 0, true, "/proj/a"), "one slot and another directory");
+        assert!(restart_for(Some(&warm), 4, 0, true, "/proj/a"), "never adopted, whatever the slot count");
+        assert_eq!(warm.cwd, "/state/antigravity-warm");
+        assert!(!restart_for(Some(&warm), 1, 1, true, "/proj/a"), "a running turn keeps its process");
+        let (used, _k2) = fake_proc(false, "/proj/a");
+        assert!(restart_for(Some(&used), 1, 0, true, "/proj/b"));
+        assert!(!restart_for(Some(&used), 1, 0, true, "/proj/a"));
+        let (idle_warm, _k3) = fake_proc(true, "/w");
+        assert!(!restart_for(Some(&idle_warm), 1, 0, false, "/w") && idle_warm.warm, "a second keep-warm leaves it alone");
         assert!(!restart_for(None, 1, 0, true, "/x"));
     }
 }

@@ -100,3 +100,7 @@ what changes if the answer differs from the plan. Tick the box once the observat
   `session/new` read the current mode, then ask for a read of `/etc/hostname` and a write outside the project; log the
   requests. If it asks: the best-effort wording in the README and the external-path rule for non-bypass modes (S-6) tighten.
   If it never asks: the README sentence stands and the guard stays blind to reads.
+
+## Limits
+
+Timeline redaction covers a secret inside one streamed chunk, not one split across two chunks. Keep-warm only pre-starts the process (version check, sign-in, `initialize`); the first turn restarts it in the project directory until item 13 is closed.

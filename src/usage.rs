@@ -723,4 +723,32 @@ mod tests {
         assert_eq!(l.agent_total("a").unwrap().unpriced, want);
         let _ = std::fs::remove_dir_all(dir);
     }
+
+    fn agy_step(model: &str, input: u64, cached: u64, output: u64) -> Sample {
+        Sample::Step { model: model.into(), counters: Counters { input, cached, output, ..Default::default() } }
+    }
+
+    #[test]
+    fn antigravity_books_tokens_at_cost_zero_under_its_own_provider() {
+        let (mut l, dir) = ledger();
+        let a = l.record("a", "antigravity", "flash", agy_step("flash", 1000, 200, 150));
+        assert_eq!((a.tokens(), a.cost), (1350, 0.0));
+        l.record("a", "antigravity", "flash", agy_step("flash", 500, 0, 50));
+        assert_eq!(l.agent_total("a").unwrap().tokens(), 1900);
+        assert_eq!(l.sum("antigravity", 1).tokens(), 1900);
+        let cards = l.model_reports("antigravity", "Antigravity");
+        assert_eq!(cards.len(), 1);
+        assert_eq!(cards[0]["id"], "antigravity:flash");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn antigravity_leaves_other_providers_totals_alone() {
+        let (mut l, dir) = ledger();
+        l.record("a", "antigravity", "flash", agy_step("flash", 10, 0, 5));
+        l.record("b", "opencode", "p/m", agy_step("p/m", 7, 0, 3));
+        assert_eq!(l.sum("opencode", 1).tokens(), 10);
+        assert_eq!(l.sum("antigravity", 1).tokens(), 15);
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }

@@ -9,6 +9,7 @@
 
 use super::opencode_events::{self as events, Ask, Step, Tracker};
 use super::opencode_http::{self as http, redact, scrub, Client};
+use super::proc::{group_rss_kb, kill_group_with, push_tail, start_time, sum_rss_mb, sweep_stale};
 use super::{AgentSpec, EventTx, ProviderEvent};
 use crate::config::Config;
 use serde_json::{json, Value};
@@ -162,19 +163,6 @@ async fn wait_ready(rx: oneshot::Receiver<()>, limit: Duration) -> Result<(), St
     }
 }
 
-/// Keep the newest `TAIL_MAX` bytes, cut on a character boundary.
-fn push_tail(tail: &mut String, line: &str) {
-    tail.push_str(line);
-    tail.push('\n');
-    if tail.len() > TAIL_MAX {
-        let mut cut = tail.len() - TAIL_MAX;
-        while !tail.is_char_boundary(cut) {
-            cut += 1;
-        }
-        tail.drain(..cut);
-    }
-}
-
 fn missing_binary_message(bin: &str) -> String {
     format!("OpenCode ({bin}) was not found. Install it with `npm i -g opencode-ai` or `curl -fsSL https://opencode.ai/install | bash`, or set PASEO_OPENCODE_BIN to its path.")
 }
@@ -206,92 +194,8 @@ fn prompt_body(mode_id: &str, provider_id: &str, model_id: &str, system: &str, t
     body
 }
 
-fn sum_rss_mb(server_kb: u64, others_kb: &[u64]) -> u64 {
-    others_kb.iter().fold(server_kb,|sum, kb| sum.saturating_add(*kb)) / 1024
-}
-
-fn group_gone(pgid: i32) -> bool {
-    // SAFETY: signal 0 only probes for the group.
-    unsafe { libc::killpg(pgid, 0) == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) }
-}
-
-async fn wait_group_gone(pgid: i32, limit: Duration) -> bool {
-    let end = Instant::now() + limit;
-    loop {
-        if group_gone(pgid) {
-            return true;
-        }
-        if Instant::now() >= end {
-            return false;
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
-}
-
-/// SIGTERM to the group, SIGKILL when it is still there after `grace`.
-async fn kill_group_with(pgid: i32, grace: Duration) {
-    if pgid <= 1 {
-        return;
-    }
-    // SAFETY: killpg only signals the group; pgid is the leader pid of a child this daemon spawned.
-    unsafe { libc::killpg(pgid, libc::SIGTERM) };
-    if !wait_group_gone(pgid, grace).await {
-        unsafe { libc::killpg(pgid, libc::SIGKILL) };
-        wait_group_gone(pgid, Duration::from_secs(2)).await;
-    }
-}
-
-fn proc_stat(pid: i32) -> Option<(i32, u64)> {
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    let mut fields = stat.rsplit(") ").next()?.split_whitespace();
-    let pgrp = fields.nth(2)?.parse().ok()?;
-    let statm = std::fs::read_to_string(format!("/proc/{pid}/statm")).ok()?;
-    let pages: u64 = statm.split_whitespace().nth(1)?.parse().ok()?;
-    // SAFETY: sysconf has no preconditions.
-    let page_kb = (unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) as u64) / 1024;
-    Some((pgrp, pages * page_kb))
-}
-
-/// Resident size, in kB, of the group leader and of every other member of its group.
-fn group_rss_kb(pgid: i32) -> (u64, Vec<u64>) {
-    let mut server = 0;
-    let mut others = Vec::new();
-    for entry in std::fs::read_dir("/proc").into_iter().flatten().flatten() {
-        let Some(pid) = entry.file_name().to_str().and_then(|n| n.parse::<i32>().ok()) else { continue };
-        match proc_stat(pid) {
-            Some((group, kb)) if group == pgid && pid == pgid => server = kb,
-            Some((group, kb)) if group == pgid => others.push(kb),
-            _ => {}
-        }
-    }
-    (server, others)
-}
-
 fn same_dir(reported: &str, cwd: &str) -> bool {
     reported == cwd || std::fs::canonicalize(reported).is_ok_and(|p| p == Path::new(cwd))
-}
-
-/// Start time of a process in clock ticks since boot (field 22 of `/proc/<pid>/stat`).
-fn start_time(pid: i32) -> Option<u64> {
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    stat.rsplit(") ").next()?.split_whitespace().nth(19)?.parse().ok()
-}
-
-/// Kill an `opencode serve` group a crashed daemon left behind. Nothing ever attaches to it.
-/// The pid file holds `<pid> <start time>`; a reused pid has another start time and is left alone.
-fn sweep_stale(cfg: &Config) {
-    let path = cfg.home.join(PID_FILE);
-    let text = std::fs::read_to_string(&path).unwrap_or_default();
-    let mut fields = text.split_whitespace();
-    let Some(pid) = fields.next().and_then(|t| t.parse::<i32>().ok()) else { return };
-    let started = fields.next().and_then(|t| t.parse::<u64>().ok());
-    let cmdline = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
-    if pid > 1 && started.is_some() && start_time(pid) == started && is_opencode_serve(&cmdline) {
-        crate::log!("opencode: stopping a server left behind by an earlier daemon (pid {pid})");
-        // SAFETY: the pid file names a group leader this daemon started; its start time and cmdline guard against a reused pid.
-        unsafe { libc::killpg(pid, libc::SIGKILL) };
-    }
-    let _ = std::fs::remove_file(&path);
 }
 
 /// An empty 0700 directory outside the state dir: OpenCode must not treat the state dir as a project.
@@ -305,7 +209,7 @@ fn neutral_dir() -> Result<PathBuf, String> {
 
 impl OpenCode {
     pub fn new(cfg: Config, events: EventTx) -> OpenCode {
-        sweep_stale(&cfg);
+        sweep_stale(&cfg.home.join(PID_FILE), is_opencode_serve, "opencode");
         let models = Self::disk_models(&cfg);
         let state = State { models, ..State::default() };
         // Tests only: `PASEO_OPENCODE_TEST_TIMEOUTS=<ms>` shortens both waits; unset, nothing changes.
@@ -488,7 +392,7 @@ impl OpenCode {
                 let _ = tx.send(());
             }
         }
-        push_tail(&mut self.inner.state.lock().unwrap().stderr_tail, line);
+        push_tail(&mut self.inner.state.lock().unwrap().stderr_tail, line, TAIL_MAX);
     }
 
     /// One attempt: spawn, wait for the ready line, then open the stream. The password is first
@@ -1105,7 +1009,6 @@ impl OpenCode {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::process::CommandExt;
     use std::time::Duration;
 
     fn xorshift(state: &mut u64) -> u64 {
@@ -1221,26 +1124,6 @@ mod tests {
     }
 
     #[test]
-    fn push_tail_clips_at_2_kib() {
-        let mut tail = String::new();
-        for i in 0..500 {
-            push_tail(&mut tail, &format!("line {i} {}", "\u{e9}\u{65e5}\u{1f600}".repeat(5)));
-            assert!(tail.len() <= 2048, "{}", tail.len());
-        }
-        assert!(tail.contains("line 499"), "the newest output is kept");
-        let mut one = String::new();
-        push_tail(&mut one, &"\u{65e5}".repeat(10_000));
-        assert!(one.len() <= 2048 && one.chars().all(|c| c == '\u{65e5}' || c == '\n'));
-        let mut mixed = String::new();
-        let mut seed = 17u64;
-        for _ in 0..300 {
-            let line: String = (0..xorshift(&mut seed) % 400).map(|_| ['a', '\u{e9}', '\u{65e5}', '\u{1f600}'][(xorshift(&mut seed) % 4) as usize]).collect();
-            push_tail(&mut mixed, &line);
-            assert!(mixed.len() <= 2048);
-        }
-    }
-
-    #[test]
     fn missing_binary_message_names_it() {
         let m = missing_binary_message("/opt/none/opencode");
         assert!(m.contains("/opt/none/opencode") && m.contains("not found") && m.contains("npm i -g opencode-ai") && m.contains("PASEO_OPENCODE_BIN"), "{m}");
@@ -1346,16 +1229,6 @@ mod tests {
         assert_eq!(prompt_body("build", "p", "m", "be brief", "x")["system"], "be brief");
     }
 
-    // ---- capacity (plan section 11, "capacity") ----
-
-    // ASSUMED: sum_rss_mb(server_rss_kb: u64, descendants_rss_kb: &[u64]) -> u64
-    #[test]
-    fn rss_feeds_capacity_observe() {
-        assert_eq!(sum_rss_mb(300 * 1024, &[100 * 1024, 50 * 1024]), 450);
-        assert_eq!(sum_rss_mb(0, &[]), 0);
-        assert_eq!(sum_rss_mb(u64::MAX / 2, &[u64::MAX / 2, u64::MAX / 2]) > 0, true, "no overflow panic");
-    }
-
     // ---- adapter surface ----
 
     #[tokio::test]
@@ -1399,57 +1272,5 @@ mod tests {
         }
         let text = oc.debug_status().to_string();
         assert!(!text.contains("dummy-password-123") && !text.contains("dummy-bearer-456"), "{text}");
-    }
-
-    // ---- process groups (AC 51, invariant 12) ----
-
-    fn group_gone(pgid: i32) -> bool {
-        unsafe { libc::killpg(pgid, 0) == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) }
-    }
-
-    // ASSUMED: kill_group_with(pgid: i32, grace: Duration) is the body of kill_group(pgid), which passes 3 s.
-    async fn run_group(script: &str) -> (tokio::process::Child, i32) {
-        let mut cmd = tokio::process::Command::new("sh");
-        cmd.args(["-c", script]).process_group(0).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
-        let child = cmd.spawn().unwrap();
-        let pgid = child.id().unwrap() as i32;
-        tokio::time::sleep(Duration::from_millis(150)).await;
-        (child, pgid)
-    }
-
-    async fn reap(mut child: tokio::process::Child) {
-        let _ = child.wait().await;
-    }
-
-    #[tokio::test]
-    async fn kill_group_takes_the_leader_and_its_grandchild() {
-        let (child, pgid) = run_group("sleep 30 & wait").await;
-        assert!(!group_gone(pgid));
-        let waiter = tokio::spawn(reap(child));
-        let started = std::time::Instant::now();
-        kill_group_with(pgid, Duration::from_secs(3)).await;
-        let _ = waiter.await;
-        assert!(group_gone(pgid), "leader and grandchild are gone after the call");
-        assert!(started.elapsed() < Duration::from_secs(2), "SIGTERM was enough");
-    }
-
-    #[tokio::test]
-    async fn kill_group_escalates_to_sigkill_when_sigterm_is_ignored() {
-        let (child, pgid) = run_group("trap '' TERM; sleep 30 & wait").await;
-        let waiter = tokio::spawn(reap(child));
-        let started = std::time::Instant::now();
-        kill_group_with(pgid, Duration::from_millis(100)).await;
-        let _ = waiter.await;
-        assert!(group_gone(pgid));
-        assert!(started.elapsed() >= Duration::from_millis(90), "it waited for the grace period first");
-    }
-
-    #[tokio::test]
-    async fn kill_group_also_kills_a_grandchild_that_outlives_the_leader() {
-        let (child, pgid) = run_group("(trap '' TERM; exec sleep 30) & wait").await;
-        let waiter = tokio::spawn(reap(child));
-        kill_group_with(pgid, Duration::from_millis(100)).await;
-        let _ = waiter.await;
-        assert!(group_gone(pgid), "SIGKILL again after the leader exited");
     }
 }

@@ -3,10 +3,13 @@
 
 pub mod claude;
 pub mod claude_stream;
+pub mod antigravity;
+pub mod antigravity_events;
 pub mod codex;
 pub mod opencode;
 pub mod opencode_events;
 pub mod opencode_http;
+pub mod proc;
 pub mod tools;
 
 use serde_json::Value;
@@ -80,10 +83,16 @@ pub fn opencode_modes() -> Value {
     ])
 }
 
+/// Antigravity takes the four Claude rows, so the app styles bypass as dangerous.
+pub fn antigravity_modes() -> Value {
+    claude_modes()
+}
+
 pub fn default_mode(provider: &str) -> &'static str {
     match provider {
         "codex" => "auto",
         "opencode" => "build",
+        "antigravity" => "default",
         _ => "default",
     }
 }
@@ -92,6 +101,7 @@ pub fn modes_for(provider: &str) -> Value {
     match provider {
         "codex" => codex_modes(),
         "opencode" => opencode_modes(),
+        "antigravity" => antigravity_modes(),
         _ => claude_modes(),
     }
 }
@@ -158,7 +168,7 @@ pub fn claude_context_window(model: &str) -> Option<u64> {
 }
 
 pub fn is_supported(provider: &str) -> bool {
-    matches!(provider, "claude" | "codex" | "opencode")
+    matches!(provider, "claude" | "codex" | "opencode" | "antigravity")
 }
 
 /// Largest file an agent or its tool commands may write.
@@ -273,8 +283,8 @@ mod tests {
 
     #[test]
     fn only_known_providers_are_supported() {
-        assert!(is_supported("claude") && is_supported("codex") && is_supported("opencode"));
-        for no in ["gemini", "", "OpenCode", "opencode ", "claude-code"] {
+        assert!(is_supported("claude") && is_supported("codex") && is_supported("opencode") && is_supported("antigravity"));
+        for no in ["gemini", "agy", "Antigravity", "antigravity ", "", "OpenCode", "opencode ", "claude-code"] {
             assert!(!is_supported(no), "{no:?}");
         }
     }
@@ -291,6 +301,18 @@ mod tests {
         for m in modes.as_array().unwrap() {
             assert!(m["label"].as_str().is_some_and(|l| !l.is_empty()) && m["description"].as_str().is_some_and(|d| !d.is_empty()), "{m}");
         }
+    }
+
+    #[test]
+    fn antigravity_modes_and_default() {
+        let modes = modes_for("antigravity");
+        assert_eq!(modes, antigravity_modes());
+        let ids: Vec<&str> = modes.as_array().unwrap().iter().map(|m| m["id"].as_str().unwrap()).collect();
+        assert_eq!(ids, ["default", "acceptEdits", "plan", "bypassPermissions"]);
+        assert_eq!(default_mode("antigravity"), "default");
+        assert_eq!(modes, claude_modes(), "the four Claude rows");
+        let bypass = modes.as_array().unwrap().iter().find(|m| m["id"] == "bypassPermissions").unwrap();
+        assert!(bypass["description"].as_str().unwrap().contains("Never ask (dangerous)"), "{bypass}");
     }
 
     #[test]

@@ -57,6 +57,15 @@ pub struct Config {
     pub opencode_keep_warm: bool,
     /// Fixed port for `opencode serve`; None picks a free one.
     pub opencode_port: Option<u16>,
+    pub antigravity_bin: String,
+    /// How long `agy acp` stays up with no active turns (0 = never reap).
+    pub antigravity_idle: Duration,
+    /// Max Antigravity turns running at once (a number or `auto`); the rest queue.
+    pub antigravity_max_active: crate::capacity::Mode,
+    /// Start `agy acp` with the daemon while Antigravity is the active CLI and keep it up.
+    pub antigravity_keep_warm: bool,
+    /// Test-only stage, permission, stall and abort timeouts.
+    pub antigravity_timeouts: crate::providers::antigravity_events::Timeouts,
     /// Auto capacity: memory budgeted per agent (MB), the most agents it may
     /// run at once, and how long the machine must stay calm before one more.
     pub agent_mb: u64,
@@ -214,6 +223,11 @@ impl Config {
             opencode_max_active: crate::capacity::Mode::parse(env("PASEO_OPENCODE_MAX_ACTIVE").as_deref()),
             opencode_keep_warm: env_bool("PASEO_OPENCODE_KEEP_WARM").unwrap_or(true),
             opencode_port: parse_port(env("PASEO_OPENCODE_PORT").as_deref()),
+            antigravity_bin: env("PASEO_ANTIGRAVITY_BIN").unwrap_or_else(|| "agy".into()),
+            antigravity_idle: env_secs("PASEO_ANTIGRAVITY_IDLE_SECS", 120),
+            antigravity_max_active: env("PASEO_ANTIGRAVITY_MAX_ACTIVE").map_or(crate::capacity::Mode::Fixed(1), |v| crate::capacity::Mode::parse(Some(&v))),
+            antigravity_keep_warm: env_bool("PASEO_ANTIGRAVITY_KEEP_WARM").unwrap_or(false),
+            antigravity_timeouts: crate::providers::antigravity_events::Timeouts::parse(&env("PASEO_ANTIGRAVITY_TEST_TIMEOUTS").unwrap_or_default()),
             agent_mb: env("PASEO_AGENT_MB").and_then(|v| v.parse().ok()).unwrap_or(300).max(50),
             auto_max_agents: env("PASEO_AUTO_MAX_AGENTS").and_then(|v| v.parse().ok()).unwrap_or(8).max(1),
             auto_stable: env_secs("PASEO_AUTO_STABLE_SECS", 150),
@@ -295,5 +309,37 @@ mod tests {
         }
         assert!(readme.contains("What OpenCode lacks") && readme.contains("OpenCode security"), "AC 48 sections");
         assert!(readme.contains("PASEO_OPENCODE_BIN") && readme.contains("opencode auth login"));
+    }
+
+    #[test]
+    fn antigravity_defaults() {
+        for var in ["PASEO_ANTIGRAVITY_BIN", "PASEO_ANTIGRAVITY_KEEP_WARM", "PASEO_ANTIGRAVITY_IDLE_SECS", "PASEO_ANTIGRAVITY_MAX_ACTIVE", "PASEO_ANTIGRAVITY_TEST_TIMEOUTS"] {
+            assert!(std::env::var(var).is_err(), "{var} is set in the test environment");
+        }
+        let cfg = Config::load(&[]);
+        assert_eq!(cfg.antigravity_bin, "agy");
+        assert!(!cfg.antigravity_keep_warm, "off, unlike the other CLIs");
+        assert_eq!(cfg.antigravity_idle, Duration::from_secs(120), "below the 300 of the other CLIs");
+        assert_eq!(cfg.antigravity_max_active, crate::capacity::Mode::Fixed(1));
+        assert_eq!(cfg.antigravity_timeouts.stage, Duration::from_secs(30));
+        assert_eq!(cfg.antigravity_timeouts.perm, Duration::from_secs(600));
+    }
+
+    #[test]
+    fn the_readme_lists_the_four_antigravity_variables_with_their_defaults() {
+        let readme = include_str!("../README.md");
+        for (var, default) in [("PASEO_ANTIGRAVITY_BIN", "agy"), ("PASEO_ANTIGRAVITY_KEEP_WARM", "false"), ("PASEO_ANTIGRAVITY_IDLE_SECS", "120"), ("PASEO_ANTIGRAVITY_MAX_ACTIVE", "1")] {
+            let row = readme.lines().find(|l| l.starts_with('|') && l.contains(var)).unwrap_or_else(|| panic!("{var} has no settings row"));
+            assert!(row.contains(default), "{var} default {default}: {row}");
+        }
+        assert!(!readme.contains("PASEO_ANTIGRAVITY_TEST_TIMEOUTS"), "the test-only variable stays out of the README");
+    }
+
+    #[test]
+    fn help_lists_the_antigravity_variables() {
+        let help = crate::HELP;
+        for var in ["PASEO_ANTIGRAVITY_BIN", "PASEO_ANTIGRAVITY_KEEP_WARM", "PASEO_ANTIGRAVITY_IDLE_SECS", "PASEO_ANTIGRAVITY_MAX_ACTIVE", "PASEO_ANTIGRAVITY_TEST_TIMEOUTS"] {
+            assert!(help.contains(var), "--help must list {var}");
+        }
     }
 }

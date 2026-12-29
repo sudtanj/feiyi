@@ -27,6 +27,8 @@ struct Proc {
     kill: Option<oneshot::Sender<()>>,
     generation: u64,
     pid: Option<u32>,
+    /// The child ended on its own; a later `kill` has nothing left to wait for.
+    exited: bool,
 }
 
 #[derive(Default)]
@@ -44,6 +46,8 @@ struct State {
     /// turn was announced; their late `turn/completed` must be ignored.
     stray_turn_end: HashSet<String>,
     open_approvals: usize,
+    /// Killed children not yet reaped: the manager starts no other CLI until this is 0.
+    stopping: usize,
     last_activity: Option<Instant>,
     models: Option<Value>,
     /// Latest `account/rateLimits/updated` snapshot, for when a limit is hit.
@@ -133,7 +137,7 @@ impl Codex {
             st.generation += 1;
             st.loaded.clear();
             st.last_activity = Some(Instant::now());
-            st.proc = Some(Proc { stdin: tx, kill: Some(kill_tx), generation: st.generation, pid });
+            st.proc = Some(Proc { stdin: tx, kill: Some(kill_tx), generation: st.generation, pid, exited: false });
             st.generation
         };
         crate::log!("codex app-server started (shared, generation {generation})");
@@ -160,9 +164,28 @@ impl Codex {
                 }
             }
             let _ = child.wait().await;
+            let killed = this.child_gone(generation);
             this.on_exit(generation);
+            if killed {
+                this.emit(ProviderEvent::CliStopped { cli: "codex" });
+            }
         });
         Ok(())
+    }
+
+    /// The child is reaped. True when `kill` stopped it, which also ends that kill's stopping count.
+    fn child_gone(&self, generation: u64) -> bool {
+        let mut st = self.inner.state.lock().unwrap();
+        match st.proc.as_mut().filter(|p| p.generation == generation) {
+            Some(p) => {
+                p.exited = true;
+                false
+            }
+            None => {
+                st.stopping = st.stopping.saturating_sub(1);
+                true
+            }
+        }
     }
 
     fn on_exit(&self, generation: u64) {
@@ -418,7 +441,15 @@ impl Codex {
             if let Some(k) = p.kill.take() {
                 let _ = k.send(());
             }
+            if !p.exited {
+                st.stopping += 1;
+            }
         }
+    }
+
+    /// A killed child is not reaped yet.
+    pub fn is_stopping(&self) -> bool {
+        self.inner.state.lock().unwrap().stopping > 0
     }
 
     /// Start the shared process ahead of the first turn and cache the model
@@ -508,3 +539,66 @@ impl Codex {
 
 #[path = "codex_events.rs"]
 mod events;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn fake(body: &str) -> (Codex, mpsc::UnboundedReceiver<ProviderEvent>) {
+        let dir = std::env::temp_dir().join(format!("feiyi-codex-{}", crate::util::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let bin = dir.join("codex");
+        std::fs::write(&bin, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut cfg = Config::load(&[]);
+        cfg.home = dir;
+        cfg.codex_bin = bin.display().to_string();
+        let (tx, rx) = mpsc::unbounded_channel();
+        (Codex::new(cfg, tx), rx)
+    }
+
+    async fn stopped(rx: &mut mpsc::UnboundedReceiver<ProviderEvent>) {
+        let event = tokio::time::timeout(Duration::from_secs(5), rx.recv()).await.expect("CliStopped within 5 s");
+        assert!(matches!(event, Some(ProviderEvent::CliStopped { cli: "codex" })));
+    }
+
+    #[tokio::test]
+    async fn a_kill_sets_stopping_until_the_child_is_reaped_then_reports_cli_stopped() {
+        let (codex, mut rx) = fake("exec sleep 30");
+        assert!(!codex.is_stopping());
+        codex.kill();
+        assert!(!codex.is_stopping(), "no child, nothing to wait for");
+        codex.spawn().unwrap();
+        assert!(codex.is_running() && !codex.is_stopping());
+        codex.kill();
+        assert!(!codex.is_running() && codex.is_stopping(), "the process is dying and its slot is not free yet");
+        stopped(&mut rx).await;
+        assert!(!codex.is_stopping());
+    }
+
+    #[tokio::test]
+    async fn a_child_that_ends_on_its_own_is_not_a_stop() {
+        let (codex, mut rx) = fake("exit 0");
+        codex.spawn().unwrap();
+        let end = Instant::now() + Duration::from_secs(5);
+        while codex.is_running() {
+            assert!(Instant::now() < end, "the exit was not noticed");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        codex.kill();
+        assert!(!codex.is_stopping() && rx.try_recv().is_err(), "nothing was killed, so nothing reports a stop");
+    }
+
+    #[tokio::test]
+    async fn a_second_generation_killed_before_the_first_is_reaped_keeps_stopping_until_both_are_gone() {
+        let (codex, mut rx) = fake("exec sleep 30");
+        codex.spawn().unwrap();
+        codex.kill();
+        codex.spawn().unwrap();
+        codex.kill();
+        stopped(&mut rx).await;
+        stopped(&mut rx).await;
+        assert!(!codex.is_stopping());
+    }
+}

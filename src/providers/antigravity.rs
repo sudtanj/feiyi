@@ -7,7 +7,7 @@
 //! and stops after `antigravity_idle` with no running turn; idle kill is the only memory control.
 
 use super::antigravity_events::{self as events, Readback, Stop, Timeouts, Update, UsageBook, Verdict};
-use super::proc::{descendants, group_rss_kb, kill_group_with, kill_pids, push_tail, start_time, sum_rss_mb, sweep_stale};
+use super::proc::{descendants, group_gone, group_rss_kb, kill_group_with, kill_pids, push_tail, start_time, sum_rss_mb, sweep_stale};
 use super::{tools, AgentSpec, EventTx, ProviderEvent};
 use crate::config::Config;
 use crate::usage::Sample;
@@ -16,6 +16,7 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::future::Future;
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
 use std::process::{ExitStatus, Stdio};
@@ -39,6 +40,8 @@ const TIMED_OUT: &str = "timed out";
 const PID_FILE: &str = "antigravity.pid";
 const MODELS_FILE: &str = "antigravity-models.json";
 const USAGE_FILE: &str = "antigravity-usage.json";
+const WARM_DIR: &str = "antigravity-warm";
+const BLOCKED: &str = "Antigravity is stopped while another CLI is active";
 
 /// One line for the stdin writer, with an optional channel for the outcome of the write.
 type Frame = (String, Option<oneshot::Sender<bool>>);
@@ -95,6 +98,8 @@ struct Proc {
     pid: u32,
     /// The directory the process was started in (plan S-4).
     cwd: String,
+    /// Started by keep-warm and not used by a turn yet: its directory is a private empty one, not a project.
+    warm: bool,
     started_at: String,
 }
 
@@ -242,6 +247,21 @@ fn validate_cwd(cwd: &OsStr) -> Result<(), String> {
 /// With one slot, a process started in another directory is replaced between turns (plan S-4).
 fn needs_cwd_restart(max_active: usize, running_turns: usize, spawn_cwd: Option<&str>, cwd: &str) -> bool {
     max_active == 1 && running_turns == 0 && spawn_cwd.is_some_and(|c| c != cwd)
+}
+
+/// Whether the running process must be replaced for a turn in `cwd`. A keep-warm process sits in an
+/// empty private directory: the first turn adopts it instead of paying a cold start, and from then
+/// on it counts as started in that turn's directory.
+fn restart_for(proc: Option<&mut Proc>, max_active: usize, running_turns: usize, counts_me: bool, cwd: &str) -> bool {
+    match proc {
+        Some(p) if p.warm && counts_me => {
+            p.warm = false;
+            p.cwd = cwd.to_string();
+            false
+        }
+        Some(p) => needs_cwd_restart(max_active, running_turns, (!p.warm).then_some(p.cwd.as_str()), cwd),
+        None => false,
+    }
 }
 
 /// One line, at most `max` bytes kept. A longer one is read through its newline and reported by
@@ -533,12 +553,12 @@ impl Antigravity {
             crate::capacity::Mode::Auto => usize::MAX,
         };
         let restart = {
-            let st = self.inner.state.lock().unwrap();
+            let mut st = self.inner.state.lock().unwrap();
             if st.blocked {
-                return Err("Antigravity is stopped while another CLI is active".into());
+                return Err(BLOCKED.into());
             }
-            let spawn_cwd = st.proc.as_ref().map(|p| p.cwd.as_str());
-            needs_cwd_restart(max_active, st.turns.len().saturating_sub(usize::from(counts_me)), spawn_cwd, cwd)
+            let turns = st.turns.len().saturating_sub(usize::from(counts_me));
+            restart_for(st.proc.as_mut(), max_active, turns, counts_me, cwd)
         };
         if restart {
             crate::log!("antigravity: restarting in another project directory");
@@ -547,7 +567,7 @@ impl Antigravity {
         if self.is_running() {
             return Ok(());
         }
-        self.spawn(cwd)?;
+        self.spawn(cwd, !counts_me)?;
         let init = json!({
             "protocolVersion": 1,
             "clientCapabilities": { "fs": { "readTextFile": false, "writeTextFile": false }, "terminal": false },
@@ -570,11 +590,17 @@ impl Antigravity {
         Ok(())
     }
 
-    fn spawn(&self, cwd: &str) -> Result<(), String> {
+    fn spawn(&self, cwd: &str, warm: bool) -> Result<(), String> {
         let cfg = &self.inner.cfg;
         let mut cmd = Command::new(&cfg.antigravity_bin);
         cmd.args(["acp", "--disable-telemetry"]).env_clear().envs(agy_env()).current_dir(cwd).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true).process_group(0);
         super::deprioritize(&mut cmd, cfg);
+        // Checked under the lock that installs the process, so a block after the checks in
+        // `start_process` cannot let one more process start.
+        let mut st = self.inner.state.lock().unwrap();
+        if st.blocked {
+            return Err(BLOCKED.into());
+        }
         let mut child = cmd.spawn().map_err(|e| if e.kind() == std::io::ErrorKind::NotFound { missing_binary_message(&cfg.antigravity_bin) } else { format!("failed to start {}: {e}", cfg.antigravity_bin) })?;
         let (Some(pid), Some(mut stdin), Some(stdout), Some(stderr)) = (child.id(), child.stdin.take(), child.stdout.take(), child.stderr.take()) else {
             return Err("Antigravity exited as it started".into());
@@ -582,24 +608,23 @@ impl Antigravity {
         let pgid = pid as i32;
         let (frames, mut frame_rx) = mpsc::unbounded_channel::<Frame>();
         let (kill_tx, mut kill_rx) = oneshot::channel::<()>();
-        let generation = {
-            let mut st = self.inner.state.lock().unwrap();
-            st.generation += 1;
-            st.tail.clear();
-            st.caps = Caps::default();
-            st.kill_when_idle = false;
-            st.usage.rebaseline_all();
-            touch(&mut st);
-            st.proc = Some(Proc { stdin: frames, kill: Some(kill_tx), generation: st.generation, pid, cwd: cwd.to_string(), started_at: crate::util::now_iso() });
-            st.generation
-        };
+        st.generation += 1;
+        st.tail.clear();
+        st.caps = Caps::default();
+        st.kill_when_idle = false;
+        st.usage.rebaseline_all();
+        touch(&mut st);
+        let generation = st.generation;
+        st.proc = Some(Proc { stdin: frames, kill: Some(kill_tx), generation, pid, cwd: cwd.to_string(), warm, started_at: crate::util::now_iso() });
         let pid_line = match start_time(pgid) {
             Some(started) => format!("{pid} {started}\n"),
             None => format!("{pid}\n"),
         };
-        if let Err(e) = crate::util::write_atomic(&cfg.home.join(PID_FILE), pid_line.as_bytes(), false) {
+        // Written under the lock, so the exit of an older process cannot remove this file.
+        if let Err(e) = crate::util::write_atomic(&cfg.home.join(PID_FILE), pid_line.as_bytes(), true) {
             crate::warn!("could not write the Antigravity pid file: {e}");
         }
+        drop(st);
         crate::log!("antigravity: agy acp started (generation {generation})");
         tokio::spawn(async move {
             while let Some((line, ack)) = frame_rx.recv().await {
@@ -656,7 +681,9 @@ impl Antigravity {
                     status
                 }
             };
-            kill_group_with(pgid, KILL_GRACE).await;
+            if !group_gone(pgid) {
+                kill_group_with(pgid, KILL_GRACE).await;
+            }
             let _ = tokio::time::timeout(Duration::from_secs(1), async {
                 let _ = out.await;
                 let _ = err.await;
@@ -692,6 +719,10 @@ impl Antigravity {
             if st.proc.as_ref().map(|p| p.generation) == Some(generation) {
                 st.proc = None;
             }
+            // Under the lock: a newer process writes its own pid file under it too.
+            if st.proc.is_none() {
+                let _ = std::fs::remove_file(self.inner.cfg.home.join(PID_FILE));
+            }
             st.stopping = false;
             st.kill_when_idle = false;
             st.loaded.clear();
@@ -707,7 +738,6 @@ impl Antigravity {
             let failed: Vec<(String, Arc<Notify>)> = ids.into_iter().filter_map(|id| st.turns.remove(&id).map(|t| (id, t.perm_cancel))).collect();
             (message, failed)
         };
-        let _ = std::fs::remove_file(self.inner.cfg.home.join(PID_FILE));
         crate::log!("antigravity: agy acp exited (generation {generation})");
         for (agent_id, wake) in failed {
             wake.notify_waiters();
@@ -956,7 +986,7 @@ impl Antigravity {
         let (serial, stage) = {
             let mut st = self.inner.state.lock().unwrap();
             if st.blocked {
-                return Err("Antigravity is stopped while another CLI is active".into());
+                return Err(BLOCKED.into());
             }
             st.next_serial += 1;
             let mut turn = Turn::new(spec.mode_id.as_deref().filter(|m| !m.is_empty()).unwrap_or("default"));
@@ -1243,31 +1273,37 @@ impl Antigravity {
     /// Stop the process after `antigravity_idle` with nothing to do, or once a hung cancel is
     /// the only thing left. Warns once about a turn that has been silent for a long time.
     pub fn reap(&self) {
-        let cfg = &self.inner.cfg;
-        let (stalled, kill) = {
-            let mut st = self.inner.state.lock().unwrap();
-            if st.proc.is_none() || st.stopping {
-                return;
-            }
-            let since = st.last_activity.map_or(Duration::MAX, |t| t.elapsed());
-            let stalled = !st.turns.is_empty() && st.perms.is_empty() && events::stall_due(since, st.stall_warned, self.inner.timeouts.stall);
-            if stalled {
-                st.stall_warned = true;
-            }
-            let idle = !cfg.antigravity_keep_warm && should_reap(since, cfg.antigravity_idle, st.turns.len(), st.perms.len());
-            let hung = st.kill_when_idle && st.turns.is_empty() && st.perms.is_empty();
-            (stalled.then(|| (st.turns.keys().cloned().collect::<Vec<_>>(), since)), idle || hung)
-        };
+        let (stalled, kill) = self.reap_step();
         if let Some((agents, since)) = stalled {
             crate::warn!("antigravity: silent for {} s while a turn runs", since.as_secs());
             for agent in agents {
                 self.notice(&agent, "warning", &format!("Antigravity has been silent for {} s. The turn is still running; stop it if it is stuck.", since.as_secs()));
             }
         }
-        if kill {
+        if let Some(kill) = kill {
             crate::log!("antigravity: agy acp idle; stopping it");
-            self.stop();
+            let _ = kill.send(());
         }
+    }
+
+    /// The decision to stop an idle process and the claim on its kill token are one step under
+    /// the lock, with `stopping` set: a turn that registers right after sees a dying process and waits.
+    fn reap_step(&self) -> (Option<(Vec<String>, Duration)>, Option<oneshot::Sender<()>>) {
+        let cfg = &self.inner.cfg;
+        let mut st = self.inner.state.lock().unwrap();
+        if st.proc.is_none() || st.stopping {
+            return (None, None);
+        }
+        let since = st.last_activity.map_or(Duration::MAX, |t| t.elapsed());
+        let stalled = !st.turns.is_empty() && st.perms.is_empty() && events::stall_due(since, st.stall_warned, self.inner.timeouts.stall);
+        if stalled {
+            st.stall_warned = true;
+        }
+        let idle = !cfg.antigravity_keep_warm && should_reap(since, cfg.antigravity_idle, st.turns.len(), st.perms.len());
+        let hung = st.kill_when_idle && st.turns.is_empty() && st.perms.is_empty();
+        let kill = if idle || hung { st.proc.as_mut().and_then(|p| p.kill.take()) } else { None };
+        st.stopping |= kill.is_some();
+        (stalled.then(|| (st.turns.keys().cloned().collect::<Vec<_>>(), since)), kill)
     }
 
     pub fn shutdown(&self) {
@@ -1286,12 +1322,18 @@ impl Antigravity {
     }
 
     /// The version gate, spawn and `initialize`, for keep-warm. A running process is left alone.
+    /// It starts in an empty private directory, not a world-readable one such as `/tmp`.
     pub async fn warm_up(&self) -> Result<(), String> {
+        if self.inner.state.lock().unwrap().blocked {
+            return Err(BLOCKED.into());
+        }
         if self.is_running() {
             return Ok(());
         }
+        let dir = self.inner.cfg.home.join(WARM_DIR);
+        std::fs::create_dir_all(&dir).and_then(|_| std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
         self.check_version().await?;
-        self.ensure_started(&std::env::temp_dir().to_string_lossy(), false).await
+        self.ensure_started(&dir.to_string_lossy(), false).await
     }
 
     /// The model list of an earlier `session/new`, or its disk copy. Never starts anything.
@@ -1684,7 +1726,7 @@ mod tests {
         assert!(matches!(stuck, Ok(None)), "a cancelled turn gives up its stage");
         assert!(agy.start_prompt("a", 1, "s1", json!({})).is_err(), "no process: nothing can be written");
         let (frames, mut written) = mpsc::unbounded_channel::<Frame>();
-        agy.inner.state.lock().unwrap().proc = Some(Proc { stdin: frames, kill: None, generation: 1, pid: 1, cwd: "/".into(), started_at: String::new() });
+        agy.inner.state.lock().unwrap().proc = Some(Proc { stdin: frames, kill: None, generation: 1, pid: 1, cwd: "/".into(), warm: false, started_at: String::new() });
         assert!(matches!(agy.start_prompt("a", 1, "s1", json!({})), Ok(None)), "cancelled: no prompt");
         assert!(written.try_recv().is_err() && rx.try_recv().is_err());
         assert!(agy.is_cancelled("a", 2), "another serial is not this turn");
@@ -1821,7 +1863,7 @@ mod tests {
         {
             let mut st = agy.inner.state.lock().unwrap();
             let (frames, _frame_rx) = mpsc::unbounded_channel();
-            st.proc = Some(Proc { stdin: frames, kill: None, generation: 1, pid: 1, cwd: "/".into(), started_at: String::new() });
+            st.proc = Some(Proc { stdin: frames, kill: None, generation: 1, pid: 1, cwd: "/".into(), warm: false, started_at: String::new() });
             st.last_activity = Some(long_ago);
             st.turns.insert("a".into(), Turn::new("default"));
         }
@@ -1873,5 +1915,113 @@ mod tests {
             });
         }
         assert_eq!(got, ["{\"a\":1}".to_string(), format!("too long {}", LINE_MAX + 5), "{\"b\":2}".to_string()]);
+    }
+
+    // ---- races, pid file and the warm directory ----
+
+    fn fake_proc(warm: bool, cwd: &str) -> (Proc, oneshot::Receiver<()>) {
+        let (frames, _) = mpsc::unbounded_channel();
+        let (kill, killed) = oneshot::channel();
+        (Proc { stdin: frames, kill: Some(kill), generation: 1, pid: 1, cwd: cwd.into(), warm, started_at: String::new() }, killed)
+    }
+
+    /// An executable script that stands in for `agy`.
+    fn fake_bin(dir: &Path, body: &str) -> String {
+        let path = dir.join("fake-agy.sh");
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path.to_string_lossy().into_owned()
+    }
+
+    async fn until(what: &str, mut done: impl FnMut() -> bool) {
+        for _ in 0..200 {
+            if done() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        panic!("timed out waiting for {what}");
+    }
+
+    #[test]
+    fn an_idle_reap_claims_the_kill_and_marks_the_process_stopping_in_one_step() {
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut cfg = temp_cfg();
+        cfg.antigravity_idle = Duration::from_secs(1);
+        let agy = Antigravity::new(cfg, tx);
+        let (proc, mut killed) = fake_proc(false, "/");
+        {
+            let mut st = agy.inner.state.lock().unwrap();
+            st.proc = Some(proc);
+            st.last_activity = Some(Instant::now() - Duration::from_secs(5));
+        }
+        let (_, kill) = agy.reap_step();
+        assert!(agy.is_stopping(), "a turn that registers now finds a dying process and waits for it");
+        assert!(kill.is_some() && killed.try_recv().is_err(), "the token is claimed but not yet sent");
+        assert!(agy.reap_step().1.is_none(), "a second pass does not stop it again");
+        kill.unwrap().send(()).unwrap();
+        assert!(killed.try_recv().is_ok());
+        agy.inner.state.lock().unwrap().proc = None;
+    }
+
+    #[tokio::test]
+    async fn a_block_after_the_restart_wait_starts_nothing_and_warm_up_checks_first() {
+        let cfg = temp_cfg();
+        let home = cfg.home.clone();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let agy = Antigravity::new(cfg, tx);
+        agy.set_allowed(false);
+        assert_eq!(agy.spawn("/", false), Err(BLOCKED.to_string()), "refused before the binary is even looked for");
+        assert_eq!(agy.warm_up().await, Err(BLOCKED.to_string()));
+        assert!(!home.join(WARM_DIR).exists() && !agy.is_running());
+    }
+
+    #[tokio::test]
+    async fn the_pid_file_is_private_and_an_older_exit_leaves_a_newer_ones_file() {
+        let mut cfg = temp_cfg();
+        let home = cfg.home.clone();
+        cfg.antigravity_bin = fake_bin(&home, "exec sleep 30");
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let agy = Antigravity::new(cfg, tx);
+        agy.spawn(&home.to_string_lossy(), true).unwrap();
+        let pid_file = home.join(PID_FILE);
+        assert_eq!(std::fs::metadata(&pid_file).unwrap().permissions().mode() & 0o777, 0o600);
+        assert!(agy.inner.state.lock().unwrap().proc.as_ref().unwrap().warm);
+        let generation = agy.inner.state.lock().unwrap().generation;
+        agy.on_exit(generation - 1, None);
+        assert!(pid_file.exists(), "the exit of an older process does not remove the running one's file");
+        agy.shutdown();
+        until("the exit", || !agy.is_running() && !pid_file.exists()).await;
+    }
+
+    #[tokio::test]
+    async fn keep_warm_starts_in_a_private_directory_under_the_state_dir() {
+        let mut cfg = temp_cfg();
+        let home = cfg.home.clone();
+        cfg.antigravity_timeouts.stage = Duration::from_millis(300);
+        cfg.antigravity_bin = fake_bin(&home, "case \"$1\" in --version) echo 1.5.1;; *) pwd > \"$0.cwd\"; exec sleep 30;; esac");
+        let seen = home.join("fake-agy.sh.cwd");
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let agy = Antigravity::new(cfg, tx);
+        assert!(agy.warm_up().await.is_err(), "the fake never answers initialize");
+        let dir = home.join(WARM_DIR);
+        assert_eq!(std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700);
+        until("the fake to report its directory", || seen.exists()).await;
+        assert_eq!(std::fs::canonicalize(std::fs::read_to_string(&seen).unwrap().trim()).unwrap(), std::fs::canonicalize(&dir).unwrap());
+        agy.shutdown();
+    }
+
+    #[test]
+    fn a_warm_process_is_adopted_by_the_first_turn_instead_of_restarted() {
+        let (mut warm, _k) = fake_proc(true, "/state/antigravity-warm");
+        assert!(!restart_for(Some(&mut warm), 1, 0, true, "/proj/a"), "one slot and another directory, still adopted");
+        assert!(!warm.warm && warm.cwd == "/proj/a");
+        assert!(restart_for(Some(&mut warm), 1, 0, true, "/proj/b"), "after its first turn the one-slot rule applies again");
+        let (mut used, _k2) = fake_proc(false, "/proj/a");
+        assert!(restart_for(Some(&mut used), 1, 0, true, "/proj/b"));
+        assert!(!restart_for(Some(&mut used), 1, 0, true, "/proj/a"));
+        let (mut idle_warm, _k3) = fake_proc(true, "/w");
+        assert!(!restart_for(Some(&mut idle_warm), 1, 0, false, "/other") && idle_warm.warm, "a second keep-warm leaves it alone");
+        assert!(!restart_for(None, 1, 0, true, "/x"));
     }
 }

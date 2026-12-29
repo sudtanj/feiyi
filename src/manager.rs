@@ -148,6 +148,11 @@ fn must_wait_for_stopping(next_cli: &str, rows: &[Cli]) -> bool {
     rows.iter().any(|c| c.name != next_cli && c.handle.as_ref().is_some_and(|h| h.is_stopping()))
 }
 
+/// Whether a turn for `cli` must wait for a dying group: another CLI's, or its own (a start would be refused).
+fn waits_for_stop(cli: &str, rows: &[Cli]) -> bool {
+    must_wait_for_stopping(cli, rows) || cli_row(rows, cli).handle.as_ref().is_some_and(|h| h.is_stopping())
+}
+
 /// The table for the rows the daemon runs; `codex` and `opencode` are the typed adapters.
 fn build_clis(codex: &Codex, opencode: &OpenCode, antigravity: &Antigravity, events: &mpsc::UnboundedSender<ProviderEvent>) -> Vec<Cli> {
     let (c, e) = (codex.clone(), events.clone());
@@ -942,7 +947,7 @@ impl Manager {
             };
             let cli = cli_of(&provider);
             // Every CLI waits while a group is dying; `CliStopped` pumps again.
-            if self.waits_for_stop(cli) {
+            if waits_for_stop(cli, &self.clis) {
                 break;
             }
             if self.active_cli != Some(cli) {
@@ -951,7 +956,7 @@ impl Manager {
                 }
                 self.switch_cli(cli, &id);
                 // The switch itself may have started the stop.
-                if self.waits_for_stop(cli) {
+                if waits_for_stop(cli, &self.clis) {
                     break;
                 }
             }
@@ -974,11 +979,6 @@ impl Manager {
                 SendOutcome::Started => {}
             }
         }
-    }
-
-    /// Whether a turn for `cli` must wait for a dying group: another CLI's, or its own (a start would be refused).
-    fn waits_for_stop(&self, cli: &str) -> bool {
-        must_wait_for_stopping(cli, &self.clis) || cli_row(&self.clis, cli).handle.as_ref().is_some_and(|h| h.is_stopping())
     }
 
     /// How many turns `cli` may run at once: its fixed cap, or what the
@@ -2360,6 +2360,22 @@ mod tests {
         opencode.running.store(true, std::sync::atomic::Ordering::SeqCst);
         opencode.shutdown();
         assert!(must_wait_for_stopping("codex", &rows), "now opencode is stopping");
+    }
+
+    #[test]
+    fn a_turn_waits_for_a_dying_group_of_another_cli_and_of_its_own() {
+        let (codex, antigravity) = (Stub::new(), Stub::new());
+        let rows = vec![Cli::stub("claude", Stub::new()), Cli::stub("codex", codex.clone()), Cli::stub("antigravity", antigravity.clone())];
+        for cli in ["claude", "codex", "antigravity"] {
+            assert!(!waits_for_stop(cli, &rows), "nothing is stopping: {cli}");
+        }
+        antigravity.running.store(true, std::sync::atomic::Ordering::SeqCst);
+        antigravity.shutdown();
+        assert!(waits_for_stop("antigravity", &rows), "its own row is stopping: a start would be refused");
+        assert!(!must_wait_for_stopping("antigravity", &rows), "the other-row term alone does not see it");
+        assert!(waits_for_stop("claude", &rows) && waits_for_stop("codex", &rows), "another row's start waits too");
+        antigravity.stopping.store(false, std::sync::atomic::Ordering::SeqCst);
+        assert!(!waits_for_stop("antigravity", &rows));
     }
 
     #[test]

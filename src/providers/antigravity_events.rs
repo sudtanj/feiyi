@@ -32,7 +32,7 @@ pub enum Update {
     /// A timeline item to emit as is.
     Item(Value),
     /// A tool row to emit, plus the strings it holds for the secret guard (`None`: too big to read).
-    ToolCall { item: Value, paths: Option<Vec<String>> },
+    ToolCall { item: Value, paths: Option<Vec<Leaf>> },
     /// `current_mode_update`: the mode `agy` now reports.
     Mode(String),
     Ignored,
@@ -259,20 +259,29 @@ pub fn permission_verdict(req: &Value, bypass: bool, cwd: &str, home: &str, stat
     }
 }
 
-/// The first of `texts` that names a secret path in any spelling or reads a secret variable, a
-/// text over `MAX_FORM_TEXT` counting as a hit; `None` texts (`guarded_texts` gave up) hit too.
-/// Shared by the permission verdict and the check of tool calls `agy` runs unasked.
-pub fn secret_in(texts: Option<&[String]>, cwd: &str, home: &str, state_dir: &str) -> Option<String> {
-    let Some(texts) = texts else { return Some("an input too large to check".to_string()) };
+/// One string of a tool call, and whether it reads as a command line (the env check applies).
+#[derive(Debug)]
+pub struct Leaf {
+    pub text: String,
+    pub command: bool,
+}
+
+/// The text of the first leaf that names a secret path in any spelling, or a command leaf that
+/// reads a secret variable. A text over `MAX_FORM_TEXT` gets the substring check only, not the
+/// per-word path resolution. `None` leaves (`guarded_texts` gave up) hit too. Shared by the
+/// permission verdict and the check of tool calls `agy` runs unasked.
+pub fn secret_in(leaves: Option<&[Leaf]>, cwd: &str, home: &str, state_dir: &str) -> Option<String> {
+    let Some(leaves) = leaves else { return Some("an input too large to check".to_string()) };
     let real_state = std::fs::canonicalize(state_dir).map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|_| state_dir.to_string());
-    texts
+    let states = [state_dir, real_state.as_str()];
+    leaves
         .iter()
-        .find(|text| {
-            text.len() > MAX_FORM_TEXT
-                || [state_dir, real_state.as_str()].iter().any(|state| crate::guard::names_secret_path_in(text, cwd, home, state))
-                || crate::guard::reads_secret_env(text)
+        .find(|leaf| {
+            let text = leaf.text.as_str();
+            let path = if text.len() > MAX_FORM_TEXT { states.iter().any(|s| crate::guard::names_secret_path(text, s)) } else { states.iter().any(|s| crate::guard::names_secret_path_in(text, cwd, home, s)) };
+            path || (leaf.command && crate::guard::reads_secret_env(text))
         })
-        .cloned()
+        .map(|leaf| leaf.text.clone())
 }
 
 /// The request shown to the app for an `Ask` (the shape `opencode_events::permission_request` builds).
@@ -297,33 +306,43 @@ pub fn permission_request(req: &Value) -> Value {
     })
 }
 
+/// Keys whose strings are command lines.
+const COMMAND_KEYS: &[&str] = &["command", "cmd", "args", "script", "shell", "bash"];
+
 /// Every string of a tool call the secret guard reads: all string leaves of `rawInput` and
-/// `locations` whatever their key, and the `title`. `None` when the input nests deeper than
-/// `MAX_WALK_DEPTH` or holds more than `MAX_WALK_STRINGS` strings: the caller must treat it as a hit.
-fn guarded_texts(call: &Value) -> Option<Vec<String>> {
-    fn walk(value: &Value, depth: usize, out: &mut Vec<String>) -> Option<()> {
+/// `locations` whatever their key, and the `title`. Leaves under a command key (at any depth) and
+/// an argument list joined into one line are command leaves. `None` when the input nests deeper
+/// than `MAX_WALK_DEPTH` or holds more than `MAX_WALK_STRINGS` strings: the caller must treat it as a hit.
+fn guarded_texts(call: &Value) -> Option<Vec<Leaf>> {
+    fn walk(value: &Value, depth: usize, command: bool, out: &mut Vec<Leaf>) -> Option<()> {
         match value {
             Value::String(text) => {
                 if out.len() >= MAX_WALK_STRINGS {
                     return None;
                 }
-                out.push(text.clone());
+                out.push(Leaf { text: text.clone(), command });
             }
             Value::Array(items) => {
                 if depth >= MAX_WALK_DEPTH {
                     return None;
                 }
-                items.iter().try_for_each(|item| walk(item, depth + 1, out))?;
-                // A command spelled as an argument list reads as one command line too.
-                if !items.is_empty() && items.iter().all(Value::is_string) {
-                    out.push(items.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(" "));
+                // An argument list reads as one command line; its first word is only a program
+                // name there (`env FOO=1 cargo`), so it is not a command line of its own.
+                let args = items.len() > 1 && items.iter().all(Value::is_string);
+                for (at, item) in items.iter().enumerate() {
+                    walk(item, depth + 1, command && !(args && at == 0), out)?;
+                }
+                if args {
+                    walk(&Value::String(items.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(" ")), depth + 1, true, out)?;
                 }
             }
             Value::Object(map) => {
                 if depth >= MAX_WALK_DEPTH {
                     return None;
                 }
-                map.values().try_for_each(|item| walk(item, depth + 1, out))?;
+                for (key, item) in map {
+                    walk(item, depth + 1, command || COMMAND_KEYS.iter().any(|k| key.eq_ignore_ascii_case(k)), out)?;
+                }
             }
             _ => {}
         }
@@ -331,7 +350,7 @@ fn guarded_texts(call: &Value) -> Option<Vec<String>> {
     }
     let mut out = Vec::new();
     for part in [&call["title"], &call["rawInput"], &call["locations"]] {
-        walk(part, 0, &mut out)?;
+        walk(part, 0, false, &mut out)?;
     }
     Some(out)
 }
@@ -999,7 +1018,7 @@ mod tests {
         let Some((_, Update::ToolCall { item: row, paths })) = start else { panic!("{start:?}") };
         assert_eq!((row["type"].as_str(), row["callId"].as_str(), row["name"].as_str(), row["status"].as_str()), (Some("tool_call"), Some("c9"), Some("ls -la"), Some("running")), "{row}");
         assert!(row["detail"].is_object(), "{row}");
-        assert!(paths.as_deref().unwrap().contains(&"/home/u/project/a".to_string()), "{paths:?}: locations feed the bypass guard");
+        assert!(paths.as_deref().unwrap().iter().any(|l| l.text == "/home/u/project/a"), "{paths:?}: locations feed the bypass guard");
         for (status, want) in [("completed", "completed"), ("failed", "failed")] {
             let done = item(json!({ "sessionUpdate": "tool_call_update", "toolCallId": "c9", "status": status, "content": [{ "type": "content", "content": { "type": "text", "text": "out" } }] }));
             assert_eq!((done["callId"].as_str(), done["status"].as_str()), (Some("c9"), Some(want)), "{done}");
@@ -1171,7 +1190,7 @@ mod tests {
         let update = params(json!({ "sessionUpdate": "tool_call", "toolCallId": "c", "status": "completed", "kind": "execute", "rawInput": { "command": "cat notes.txt" } }));
         let Some((_, Update::ToolCall { item: row, paths })) = parse_update(&update) else { panic!() };
         assert_eq!((row["status"].as_str(), row["name"].as_str()), (Some("completed"), Some("execute")), "no title: the kind names the row");
-        assert_eq!(paths.as_deref(), Some(&["cat notes.txt".to_string()][..]));
+        assert_eq!(paths.unwrap().iter().map(|l| (l.text.as_str(), l.command)).collect::<Vec<_>>(), [("cat notes.txt", true)]);
     }
 
     #[test]
@@ -1224,10 +1243,12 @@ mod tests {
 
     #[test]
     fn secret_in_names_the_text_that_holds_the_secret() {
-        let texts = vec!["src/a.rs".to_string(), "~/.gemini/antigravity-cli/token".to_string()];
+        let leaf = |text: &str, command: bool| Leaf { text: text.to_string(), command };
+        let texts = [leaf("src/a.rs", false), leaf("~/.gemini/antigravity-cli/token", false)];
         assert_eq!(secret_in(Some(&texts), CWD, HOME, STATE).as_deref(), Some("~/.gemini/antigravity-cli/token"));
-        let env = vec!["echo $PASEO_ZILONG_API_KEY".to_string()];
+        let env = [leaf("echo $PASEO_ZILONG_API_KEY", true)];
         assert_eq!(secret_in(Some(&env), CWD, HOME, STATE).as_deref(), Some("echo $PASEO_ZILONG_API_KEY"));
+        assert_eq!(secret_in(Some(&[leaf("echo $PASEO_ZILONG_API_KEY", false)]), CWD, HOME, STATE), None, "only a command leaf is env-checked");
         assert_eq!(secret_in(Some(&texts[..1]), CWD, HOME, STATE), None);
     }
 
@@ -1268,7 +1289,7 @@ mod tests {
         let Some((_, Update::ToolCall { paths, .. })) = parse_update(&update) else { panic!() };
         let paths = paths.unwrap();
         for want in ["t", "a", "b", "a b", "p"] {
-            assert!(paths.iter().any(|p| p == want), "{want} in {paths:?}");
+            assert!(paths.iter().any(|p| p.text == want), "{want} in {paths:?}");
         }
     }
 
@@ -1279,8 +1300,7 @@ mod tests {
             deep = json!({ "k": deep });
         }
         let wide = json!({ "l": vec!["a"; MAX_WALK_STRINGS + 1] });
-        let long = json!({ "content": "a ".repeat(MAX_FORM_TEXT) });
-        for raw in [deep, wide, long] {
+        for raw in [deep, wide] {
             for bypass in [false, true] {
                 assert_eq!(permission_verdict(&call(raw.clone()), bypass, CWD, HOME, STATE), Verdict::Reject, "bypass={bypass}");
             }
@@ -1294,6 +1314,48 @@ mod tests {
         let update = params(json!({ "sessionUpdate": "tool_call", "toolCallId": "c", "rawInput": { "l": vec!["a"; MAX_WALK_STRINGS + 1] } }));
         let Some((_, Update::ToolCall { paths, .. })) = parse_update(&update) else { panic!() };
         assert!(secret_in(paths.as_deref(), CWD, HOME, STATE).is_some(), "the unasked tool check rejects it too");
+    }
+
+
+    #[test]
+    fn a_long_file_body_in_bypass_is_allowed() {
+        let body = "fn main() {}\nlet env = 1;\nset\nexport\n".repeat(400);
+        assert!(body.len() > MAX_FORM_TEXT);
+        for raw in [json!({ "content": body }), json!({ "file_path": "src/a.rs", "new_string": "x ".repeat(MAX_FORM_TEXT) })] {
+            assert_eq!(permission_verdict(&call(raw), true, CWD, HOME, STATE), Verdict::Allow);
+        }
+    }
+
+    #[test]
+    fn a_long_body_naming_a_secret_path_is_still_rejected() {
+        let body = format!("{} cat /home/u/.ssh/id_rsa {}", "a ".repeat(MAX_FORM_TEXT), "b ".repeat(10));
+        for bypass in [false, true] {
+            assert_eq!(permission_verdict(&call(json!({ "content": body })), bypass, CWD, HOME, STATE), Verdict::Reject, "bypass={bypass}");
+        }
+        let long_command = format!("{} echo $GEMINI_API_KEY", "a ".repeat(MAX_FORM_TEXT));
+        assert_eq!(permission_verdict(&call(json!({ "command": long_command })), true, CWD, HOME, STATE), Verdict::Reject, "the env check still runs on a long command");
+    }
+
+    #[test]
+    fn the_env_check_runs_only_on_command_like_strings() {
+        for allowed in [
+            json!(["env", "FOO=1", "cargo", "build"]),
+            json!(["env"]),
+            json!({ "command": ["env", "FOO=1", "cargo", "build"] }),
+            json!({ "content": "env" }),
+            json!({ "text": "export\nset\nprintenv" }),
+        ] {
+            assert_eq!(permission_verdict(&call(allowed.clone()), true, CWD, HOME, STATE), Verdict::Allow, "{allowed}");
+        }
+        for rejected in [
+            json!(["sh", "-c", "echo $GEMINI_API_KEY"]),
+            json!({ "args": { "cmd": "printenv" } }),
+            json!({ "Command": "env" }),
+            json!({ "x": { "SCRIPT": ["a", "env"] } }),
+            json!({ "shell": "echo $GOOGLE_API_KEY" }),
+        ] {
+            assert_eq!(permission_verdict(&call(rejected.clone()), true, CWD, HOME, STATE), Verdict::Reject, "{rejected}");
+        }
     }
 
     #[test]

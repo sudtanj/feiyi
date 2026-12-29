@@ -999,7 +999,7 @@ mod tests {
         let Some((_, Update::ToolCall { item: row, paths })) = start else { panic!("{start:?}") };
         assert_eq!((row["type"].as_str(), row["callId"].as_str(), row["name"].as_str(), row["status"].as_str()), (Some("tool_call"), Some("c9"), Some("ls -la"), Some("running")), "{row}");
         assert!(row["detail"].is_object(), "{row}");
-        assert!(paths.contains(&"/home/u/project/a".to_string()), "{paths:?}: locations feed the bypass guard");
+        assert!(paths.as_deref().unwrap().contains(&"/home/u/project/a".to_string()), "{paths:?}: locations feed the bypass guard");
         for (status, want) in [("completed", "completed"), ("failed", "failed")] {
             let done = item(json!({ "sessionUpdate": "tool_call_update", "toolCallId": "c9", "status": status, "content": [{ "type": "content", "content": { "type": "text", "text": "out" } }] }));
             assert_eq!((done["callId"].as_str(), done["status"].as_str()), (Some("c9"), Some(want)), "{done}");

@@ -170,15 +170,11 @@ pub(crate) fn names_secret_path_budget(text: &str, cwd: &str, home: &str, state:
     for segment in text.split(|c| matches!(c, ';' | '&' | '|' | '\n' | '(' | ')' | '`')) {
         let words: Vec<&str> = segment.split(|c: char| c.is_whitespace() || "\"'<>=".contains(c)).filter(|w| !w.is_empty()).collect();
         let bases = [cwd, dir.as_str()];
-        let near_secrets = bases.iter().any(|b| b.starts_with(home) || b.starts_with(state));
         for word in words.iter().filter(|w| seen.insert((**w, dir.clone()))) {
             if *budget == 0 {
                 return true;
             }
             *budget -= 1;
-            if !near_secrets && !word.contains(['/', '.', '~', '$']) {
-                continue;
-            }
             if bases.iter().any(|base| path_forms(word, base, home).iter().any(|form| names_secret_path(form, state))) {
                 return true;
             }
